@@ -88,6 +88,15 @@ test("badge-only notification (no event_id) is acknowledged without waking", asy
   assert.equal(ctx.pending.length, 0);
 });
 
+test("malformed path secret is 401, not a throw", async () => {
+  const base = new URL("https://r/_matrix/push/v1/notify/%ZZ");
+  assert.equal(authorised(base, { notification: {} }, ENV.PUSH_SECRET), false);
+  const ctx = fakeCtx();
+  const res = await handleNotify(notify({ notification: { event_id: "$x" } }, "/_matrix/push/v1/notify/%ZZ"), ENV, ctx, fakeFetch().impl);
+  assert.equal(res.status, 401);
+  assert.equal(ctx.pending.length, 0);
+});
+
 test("non-JSON body is 400", async () => {
   const res = await handleNotify(notify("not json"), ENV, fakeCtx(), fakeFetch().impl);
   assert.equal(res.status, 400);

@@ -44,7 +44,14 @@ export function authorised(url, body, secret) {
     }
   }
   const suffix = url.pathname.slice(NOTIFY_PATH.length).replace(/^\//, "");
-  return suffix.length > 0 && safeEqual(decodeURIComponent(suffix), secret);
+  if (suffix.length === 0) return false;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(suffix);
+  } catch {
+    return false; // malformed percent-encoding, e.g. /notify/%ZZ
+  }
+  return safeEqual(decoded, secret);
 }
 
 export async function wakeRunpod(env, input, fetchImpl = fetch) {
