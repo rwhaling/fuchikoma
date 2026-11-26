@@ -1,0 +1,183 @@
+# fuchikoma
+
+A private Matrix room where you chat with a [Pi](https://pi.dev) coding agent
+that runs on a Runpod Serverless CPU worker. Nothing runs while you're not
+talking to it.
+
+```
+You (Element)                matrix.org                 Cloudflare Worker          Runpod Serverless (CPU)
+  "fix the tests" ──────▶  your room   ──HTTP pusher──▶  relay/  ──POST /run──▶  worker/handler.py
+                                ▲                         (free plan)               │ sync room
+                                │                                                   │ pi --print (as user pi)
+                                └──────────────── m.notice reply ◀──────────────────┘ state on network volume
+```
+
+- **relay/** is a Matrix push gateway on Cloudflare Workers. It checks the
+  pusher secret, answers `{"rejected":[]}`, and queues a Runpod job. A cron
+  every 12 h sends a `keepalive` job so the idle endpoint isn't scaled away.
+  The job also answers any message whose push was lost.
+- **worker/** is the Runpod image. Each job takes the lock, syncs the room
+  since the last position, and answers every new `m.text` from you. Two
+  commands are handled locally: `!new` starts a fresh session and `!status`
+  reports worker info. Everything else is one Pi turn, replied as `m.notice`.
+- **docs/plan.md** is the full design and implementation plan. It includes
+  the end-to-end encryption phase (Part B) and future work (Part C).
+
+The MVP room is unencrypted. Encryption is the next phase (docs/plan.md, Part B).
+
+## Security model
+
+- Pi runs as the unprivileged `pi` user (`runuser`). Its environment is
+  built from scratch and holds only `OPENROUTER_API_KEY`, `HOME`, `PATH`,
+  `LANG`, `TERM` and Pi's own config variables.
+- Pi never sees the Matrix token or password, the push secret or the Runpod key.
+- `matrix/` and `sessions/` on the volume are root-only (0700). The session
+  file is copied to a private temp dir for the turn and copied back atomically.
+- Anything posted to the room is scrubbed of known secret values first.
+- The relay never rejects a pushkey, because rejecting one would make
+  matrix.org delete the pusher. A wrong secret gets a 401 and wakes nothing.
+
+## Layout
+
+```
+worker/
+  Dockerfile                 node:22 + python3 + pi@1.4.0, user `pi`
+  handler.py                 runpod.serverless.start entry point
+  core/app.py                the job: lock → token → pusher → sync → handle → save
+  core/state.py              volume layout, atomic writes, lock, handled_ids
+  core/pi_runner.py          session check-out/in, minimal env, runuser, timeout
+  core/commands.py           !new / !status, reply splitting
+  adapters/matrix_plain.py   tiny Matrix C-S client (sync, send, typing, login, pushers)
+  templates/AGENTS.md        Pi's instructions, copied into its agent dir each run
+  tests/                     pytest (no network)
+relay/
+  src/index.js, wrangler.toml, test/   Cloudflare Worker + node:test tests
+scripts/
+  pusher.py                  list / set / delete the bot's pusher (stdlib only)
+  smoke_test.py              relay and runpod smoke tests (stdlib only)
+.env.example                 template for the git-ignored .env.local
+.github/workflows/ci.yml     tests, then build linux/amd64 → ghcr.io/<owner>/fuchikoma-worker
+```
+
+Volume (`/runpod-volume`):
+
+```
+matrix/   next_batch  handled_ids.json  device_id  token     (root, 0700)
+sessions/ main.jsonl  archive/                                (root, 0700)
+work/main/                                                    (pi) Pi's cwd
+home/.pi/agent/  AGENTS.md settings.json …                    (pi) Pi's HOME/config
+lock
+```
+
+## Configuration
+
+Runpod endpoint environment. Store secrets as Runpod secrets and reference
+them as `{{ RUNPOD_SECRET_<name> }}`.
+
+| Variable | Required | Notes |
+|---|---|---|
+| `OPENROUTER_API_KEY` | yes (secret) | Use a dedicated key with a credit limit |
+| `PI_MODEL` | yes | OpenRouter model id, e.g. `anthropic/claude-sonnet-4.5`; `openrouter/` is prefixed automatically |
+| `MATRIX_BOT_PASSWORD` | yes (secret) | Used to log in when there's no token and to re-login on 401 |
+| `MATRIX_ACCESS_TOKEN` | optional (secret) | Initial token. If unset, the worker logs in with the password on first run and keeps the token on the volume |
+| `PUSH_SECRET` | yes (secret) | Same value as the relay's `PUSH_SECRET` |
+| `RELAY_PUSH_URL` | yes | `https://fuchikoma-relay.<subdomain>.workers.dev/_matrix/push/v1/notify`; the worker registers the pusher itself |
+| `PI_THINKING` | no | `off`…`max` |
+| `PI_TIMEOUT_SECONDS` | no | Default 1200 (20 min), inside the 30-min execution timeout |
+| `MATRIX_ROOM_ID` | yes | The private room, e.g. `!abc…` (no default) |
+| `MATRIX_HUMAN_USERS` | yes | Comma-separated user IDs the bot answers (no default) |
+| `MATRIX_BOT_USER` | yes | The bot's user ID (no default) |
+| `MATRIX_HOMESERVER`, `MATRIX_DEVICE_ID` | no | Default `https://matrix-client.matrix.org`, `pi-runpod-worker` |
+
+The relay uses three Cloudflare secrets: `PUSH_SECRET`, `RUNPOD_KEY` (scoped
+to this endpoint) and `RUNPOD_ENDPOINT_ID`.
+
+**No personal or account identifiers are committed.** The worker has no
+built-in user, bot or room IDs; they come only from the endpoint's
+environment. For local scripts, copy `.env.example` to `.env.local`
+(git-ignored) and fill it in; `scripts/*.py` read it automatically, and
+values already in your shell win. Keep secrets in a password manager and
+export them per shell rather than writing them to `.env.local`.
+
+## Deploy runbook
+
+Steps marked 💲 cost money. Everything else is free. Never set Active
+Workers above 0.
+
+1. **Image (free).** Push to `main`. CI runs the tests and then publishes
+   `ghcr.io/<owner>/fuchikoma-worker:latest` and `:sha-<short>`. The package
+   is private like the repo. Give Runpod a classic GitHub token with only
+   `read:packages` (Settings → Container Registry Auth) and select it on the
+   endpoint template.
+2. **OpenRouter (free to set up).** Create a key for this bot with a daily
+   or total credit limit, then pick `PI_MODEL`.
+3. **Runpod secrets (free).** Create `openrouter_api_key`,
+   `matrix_bot_password`, `push_secret`, and optionally `matrix_access_token`.
+   Generate the push secret with `openssl rand -hex 32`.
+4. 💲 **Network volume.** Create a 10 GB volume in **US-CA-2**. It is
+   billed monthly while it exists. US-CA-2 listed only high-performance
+   volumes (~$0.14/GB/mo), so expect about **$1.40/mo**. Check the price
+   shown before you create it.
+5. **Endpoint (free while idle).** Create a queue-based endpoint:
+   - CPU worker cpu3g (2 vCPU / 8 GB, $0.10/hr) or cpu3c (2 vCPU / 4 GB, $0.072/hr)
+   - Active workers 0, max workers 1
+   - Idle timeout 60 s, execution timeout 1800 s, FlashBoot on
+   - The volume from step 4 attached
+   - Image and env from the table above
+
+   You pay per second only while a worker runs.
+6. **Runpod API key (free).** Create a restricted key that can only run this
+   endpoint. This is the relay's `RUNPOD_KEY`.
+7. **Relay (free plan).** In `relay/`:
+   - `npx wrangler login`
+   - `npx wrangler secret put RUNPOD_ENDPOINT_ID`
+   - `npx wrangler secret put PUSH_SECRET`
+   - `npx wrangler secret put RUNPOD_KEY`
+   - `npx wrangler deploy`
+
+   Check it with `python3 scripts/smoke_test.py relay --bad-secret` (URL from `RELAY_URL`),
+   which should return a 401.
+8. 💲 **First job.** Run `RUNPOD_KEY=… python3 scripts/smoke_test.py runpod`.
+   It costs well under 1¢: one cold start plus a sync. This first job:
+   - logs in, or validates the token
+   - registers the pusher
+   - records the sync position
+   - answers any message you sent in the last 10 minutes
+
+   Check the pusher with `MATRIX_ACCESS_TOKEN=… python3 scripts/pusher.py list`.
+9. 💲 **End to end.** Send `!status` in Element. You should get a reply
+   without any model call. Then send a real prompt. Each message costs:
+   - about 0.2–1¢ of CPU time (a 1–5 min turn plus the 60 s idle tail)
+   - plus the OpenRouter tokens, which usually dominate
+
+### End-to-end checklist
+
+- [ ] `!status` replies within ~30 s of a cold start. It shows "secrets dir private: yes".
+- [ ] A prompt shows the typing indicator, then a reply.
+- [ ] A second prompt remembers the first (same session). `!new` resets it.
+- [ ] Two quick messages both get answered, once each.
+- [ ] Ask Pi to `env | sort`: the reply lists no MATRIX/PUSH/RUNPOD variables.
+- [ ] Ask Pi to `ls -la /runpod-volume/matrix`: permission denied.
+- [ ] Killing a job mid-turn (cancel in the Runpod console) leaves no duplicate replies after the next message.
+
+## Development
+
+```sh
+cd worker && pip install -r requirements-dev.txt && python -m pytest -q
+cd relay && node --test test/*.test.js
+docker build --platform linux/amd64 -t fuchikoma-worker:dev worker/
+```
+
+The worker tests use an in-memory homeserver and a fake `pi` binary, so
+nothing touches the network. The Pi flags used are `--print`, `--no-approve`,
+`--model openrouter/<id>`, `--session <path>` and `--`. They were checked
+against the Pi 1.4.0 docs, and a local run confirmed that one session file
+is created and reused at the given path.
+
+## Not yet verified on the live services
+
+- Whether matrix.org forwards `data.secret` to the push gateway. If it
+  doesn't, register the pusher URL as `…/notify/<PUSH_SECRET>`; the relay
+  accepts that too.
+- Whether the Runpod network volume honours chmod/chown. `!status` reports it.
+- Whether matrix.org access tokens expire. Re-login on 401 covers it either way.

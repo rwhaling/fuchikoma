@@ -1,0 +1,20 @@
+# Cloudflare Worker for the fuchikoma Matrix push relay (free plan is enough).
+# Deploy:   npx wrangler login && npx wrangler deploy
+# Secrets:  npx wrangler secret put PUSH_SECRET
+#           npx wrangler secret put RUNPOD_KEY
+#           npx wrangler secret put RUNPOD_ENDPOINT_ID
+# (the endpoint ID is stored as a secret only to keep account identifiers
+#  out of the repo; nothing deployment-specific is committed here)
+name = "fuchikoma-relay"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[triggers]
+# Every 12 hours: keeps the idle endpoint from being scaled away and
+# catches up on any message whose push was lost. Each run is a short
+# cold start on the CPU worker (a fraction of a cent).
+crons = ["17 */12 * * *"]
+
+[observability]
+enabled = true
