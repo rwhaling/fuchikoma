@@ -25,23 +25,31 @@ from envfile import load_env_local
 
 load_env_local()
 
+# Cloudflare refuses Python's default "Python-urllib" User-Agent with a 403
+# (error 1010), so every request sends an explicit one.
+UA = {"User-Agent": "fuchikoma-smoke-test/1.0"}
+
 
 def post(url, body, headers=None):
     req = urllib.request.Request(
         url,
         method="POST",
         data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", **(headers or {})},
+        headers={"Content-Type": "application/json", **UA, **(headers or {})},
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+        raw = e.read() or b"{}"
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"body": raw[:200].decode(errors="replace")}
 
 
 def get(url, headers):
-    req = urllib.request.Request(url, headers=headers)
+    req = urllib.request.Request(url, headers={**UA, **headers})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read())
 
@@ -53,8 +61,11 @@ def relay(args):
     if not secret:
         sys.exit("PUSH_SECRET is not set (or pass --bad-secret)")
     base = args.url.rstrip("/")
-    with urllib.request.urlopen(f"{base}/health", timeout=30) as r:
-        print("health:", r.status, r.read().decode().strip())
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/health", headers=UA), timeout=30) as r:
+            print("health:", r.status, r.read().decode().strip())
+    except urllib.error.HTTPError as e:
+        sys.exit(f"health: {e.code} {e.read()[:200].decode(errors='replace')} (check RELAY_URL is just the base URL)")
     body = {
         "notification": {
             "event_id": "$smoke-test",

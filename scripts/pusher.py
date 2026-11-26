@@ -37,7 +37,11 @@ def call(method, path, body=None):
         f"{HS}/_matrix/client/v3{path}",
         method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "fuchikoma-pusher/1.0",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
