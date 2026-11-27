@@ -499,3 +499,37 @@ The code in this repo follows the plan above. It differs in these places:
   `fuchikoma-relay-1`.
 - **Image pins.** The base is `node:22-bookworm-slim`, Pi 1.4.0 needs
   Node ≥ 22.19, and runpod is pinned to 2.4.0.
+
+## Part B as built
+
+The encrypted mode follows B2–B4, with these differences (rationale in
+`docs/e2ee-spike.md`):
+
+- **Library:** mindroom-nio 1.4.4, a vodozemac-based fork of matrix-nio with
+  headless self cross-signing. The handler stays in Python; there is no Node
+  helper.
+- **Recovery key:** `MATRIX_BOT_RECOVERY_KEY` holds the bot's master and
+  self-signing seeds (base32 with a checksum). It isn't Element's secret
+  storage key. `worker/tools/e2ee_bootstrap.py` creates it on the owner's
+  machine; the worker never creates or rotates the identity.
+- **No server-side key backup yet.** Messages that can't be decrypted get
+  an encrypted "please resend" notice (B3.5), after one short wait for
+  late room keys.
+- **Store handling:** the store is a single archive, `matrix/e2ee/store.fkcs`,
+  with `.bak.1`–`.bak.3` (B2.3).
+  - SQLite is copied with the backup API, and the archive is optionally
+    sealed with `MATRIX_CRYPTO_STORE_PASSPHRASE`.
+  - It is checked in after every sync, so room keys survive a job killed
+    mid-turn, and once more at the end, even after an error.
+  - A corrupt primary falls back to the newest good backup.
+- **Device:** encrypted mode uses its own device (`FKPI…`), with its token
+  and sync position in `matrix/e2ee/`. The plain device in `matrix/` is left
+  alone, so switching back is just env changes. A lost store means a new
+  device: the homeserver won't take new keys for an existing device ID.
+  `MATRIX_BOT_PASSWORD` is therefore required.
+- **Joining:** the worker accepts an invite to `MATRIX_ROOM_ID`, only from a
+  `MATRIX_HUMAN_USERS` user.
+- **Image:** the base moves to `node:22-trixie-slim` for Python 3.13.
+- **Tests:** B6 items 1–5, 7 and 8 are automated against a local Synapse
+  (`worker/tests/test_e2ee_synapse.py`, also in CI). Item 6 is covered by
+  unit tests and the existing live checklist.

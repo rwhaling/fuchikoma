@@ -6,6 +6,8 @@ plus os.replace so a crash mid-write never leaves a torn file behind.
 
 Layout:
     matrix/            root-only (0700): next_batch, handled_ids.json, device_id, token
+    matrix/e2ee/       root-only (0700), encrypted mode only: token, device_id,
+                       next_batch, store.fkcs (+ .bak.1..3), see crypto_store.py
     sessions/          root-only (0700): main.jsonl, archive/
     work/main/         Pi's working directory (owned by the pi user)
     home/              Pi's HOME (owned by the pi user); Pi config in home/.pi/agent
@@ -31,6 +33,24 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, mode)
@@ -70,12 +90,56 @@ def read_text(path: Path) -> str | None:
 
 
 @dataclass
+class AuthState:
+    """Token, device id and sync position for one Matrix device.
+
+    The plain adapter keeps these directly in matrix/; encrypted mode uses a
+    separate device and keeps its own copies in matrix/e2ee/.
+    """
+
+    dir: Path
+
+    def get_token(self) -> str | None:
+        return read_text(self.dir / "token")
+
+    def set_token(self, token: str) -> None:
+        atomic_write_text(self.dir / "token", token + "\n")
+
+    def get_device_id(self) -> str | None:
+        return read_text(self.dir / "device_id")
+
+    def set_device_id(self, device_id: str) -> None:
+        atomic_write_text(self.dir / "device_id", device_id + "\n")
+
+    def get_next_batch(self) -> str | None:
+        return read_text(self.dir / "next_batch")
+
+    def set_next_batch(self, token: str) -> None:
+        atomic_write_text(self.dir / "next_batch", token + "\n")
+
+    def forget_device(self) -> None:
+        """Drop the token and device id (the sync position is kept)."""
+        for name in ("token", "device_id"):
+            try:
+                (self.dir / name).unlink()
+            except FileNotFoundError:
+                pass
+
+
+@dataclass
 class Volume:
     root: Path
 
     @property
     def matrix_dir(self) -> Path:
         return self.root / "matrix"
+
+    @property
+    def e2ee_dir(self) -> Path:
+        return self.matrix_dir / "e2ee"
+
+    def auth(self, e2ee: bool = False) -> AuthState:
+        return AuthState(self.e2ee_dir if e2ee else self.matrix_dir)
 
     @property
     def sessions_dir(self) -> Path:
@@ -114,7 +178,7 @@ class Volume:
         chmod/chown failures are tolerated (some network filesystems ignore
         them); the result is reported by !status via `permissions_ok`.
         """
-        for d in (self.matrix_dir, self.sessions_dir, self.archive_dir):
+        for d in (self.matrix_dir, self.e2ee_dir, self.sessions_dir, self.archive_dir):
             d.mkdir(parents=True, exist_ok=True)
             _try(os.chmod, d, 0o700)
         for d in (self.work_dir, self.home_dir, self.pi_agent_dir):
@@ -128,7 +192,8 @@ class Volume:
 
     def permissions_ok(self) -> bool:
         try:
-            return (self.matrix_dir.stat().st_mode & 0o077) == 0
+            dirs = [self.matrix_dir] + ([self.e2ee_dir] if self.e2ee_dir.exists() else [])
+            return all((d.stat().st_mode & 0o077) == 0 for d in dirs)
         except FileNotFoundError:
             return False
 

@@ -23,7 +23,9 @@ You (Element)                matrix.org                 Cloudflare Worker       
 - **docs/plan.md** is the full design and implementation plan. It includes
   the end-to-end encryption phase (Part B) and future work (Part C).
 
-The MVP room is unencrypted. Encryption is the next phase (docs/plan.md, Part B).
+The MVP room is unencrypted. End-to-end encryption is built but off by
+default (`MATRIX_E2EE=1`). See [Turning on encryption](#turning-on-encryption)
+and [docs/e2ee-spike.md](docs/e2ee-spike.md).
 
 ## Security model
 
@@ -34,6 +36,10 @@ The MVP room is unencrypted. Encryption is the next phase (docs/plan.md, Part B)
 - `matrix/` and `sessions/` on the volume are root-only (0700). The session
   file is copied to a private temp dir for the turn and copied back atomically.
 - Anything posted to the room is scrubbed of known secret values first.
+- With encryption on, the crypto store is only ever opened in a root-only
+  temp dir, never on the volume. `MATRIX_BOT_RECOVERY_KEY` and
+  `MATRIX_CRYPTO_STORE_PASSPHRASE` stay with the handler, and the bot
+  refuses to send anything unencrypted to the room.
 - The relay never rejects a pushkey, because rejecting one would make
   matrix.org delete the pusher. A wrong secret gets a 401 and wakes nothing.
 
@@ -47,9 +53,14 @@ worker/
   core/state.py              volume layout, atomic writes, lock, handled_ids
   core/pi_runner.py          session check-out/in, minimal env, runuser, timeout
   core/commands.py           !new / !status, reply splitting
+  core/e2ee.py               encrypted mode per job: crypto store check-out/in
+  core/crypto_store.py       sealed store archive on the volume, rotating backups
+  core/recovery_key.py       MATRIX_BOT_RECOVERY_KEY format
   adapters/matrix_plain.py   tiny Matrix C-S client (sync, send, typing, login, pushers)
+  adapters/matrix_e2ee.py    encrypted room via mindroom-nio (vodozemac)
+  tools/e2ee_bootstrap.py    one-time: create the bot's cross-signing identity
   templates/AGENTS.md        Pi's instructions, copied into its agent dir each run
-  tests/                     pytest (no network)
+  tests/                     pytest (no network), plus Synapse-backed E2EE tests
 relay/
   src/index.js, wrangler.toml, test/   Cloudflare Worker + node:test tests
 scripts/
@@ -63,6 +74,7 @@ Volume (`/runpod-volume`):
 
 ```
 matrix/   next_batch  handled_ids.json  device_id  token     (root, 0700)
+matrix/e2ee/  token device_id next_batch store.fkcs(.bak.1-3) (root, 0700) encrypted mode only
 sessions/ main.jsonl  archive/                                (root, 0700)
 work/main/                                                    (pi) Pi's cwd
 home/.pi/agent/  AGENTS.md settings.json …                    (pi) Pi's HOME/config
@@ -87,7 +99,13 @@ them as `{{ RUNPOD_SECRET_<name> }}`.
 | `MATRIX_ROOM_ID` | yes | The private room, e.g. `!abc…` (no default) |
 | `MATRIX_HUMAN_USERS` | yes | Comma-separated user IDs the bot answers (no default) |
 | `MATRIX_BOT_USER` | yes | The bot's user ID (no default) |
-| `MATRIX_HOMESERVER`, `MATRIX_DEVICE_ID` | no | Default `https://matrix-client.matrix.org`, `pi-runpod-worker` |
+| `MATRIX_HOMESERVER`, `MATRIX_DEVICE_ID`, `MATRIX_DEVICE_DISPLAY_NAME` | no | Default `https://matrix-client.matrix.org`, `pi-runpod-worker`, `pi-runpod-worker` |
+| `MATRIX_E2EE` | no | `1` to use an encrypted room; see [Turning on encryption](#turning-on-encryption) |
+| `MATRIX_BOT_RECOVERY_KEY` | with E2EE (secret) | Written by `tools/e2ee_bootstrap.py`; restores the bot's identity on a new device |
+| `MATRIX_CRYPTO_STORE_PASSPHRASE` | no (secret) | Encrypts the crypto store at rest (AES-256-GCM, scrypt). Changing it makes the store unreadable, which then forces a new device |
+
+With E2EE on, `MATRIX_BOT_PASSWORD` is required and `MATRIX_ACCESS_TOKEN` is
+not used: the encrypted device logs itself in.
 
 The relay uses three Cloudflare secrets: `PUSH_SECRET`, `RUNPOD_KEY` (scoped
 to this endpoint) and `RUNPOD_ENDPOINT_ID`.
@@ -160,6 +178,45 @@ Workers above 0.
 - [ ] Ask Pi to `ls -la /runpod-volume/matrix`: permission denied.
 - [ ] Killing a job mid-turn (cancel in the Runpod console) leaves no duplicate replies after the next message.
 
+## Turning on encryption
+
+The bot keeps a cross-signed identity, so Element treats its device as
+verified. Its crypto store lives on the volume. Messages it can't decrypt
+get an encrypted "please resend". The design and library choice are in
+[docs/e2ee-spike.md](docs/e2ee-spike.md).
+
+1. **Bot identity (free, once, on your machine).** You need Python ≥ 3.12.
+   ```sh
+   cd worker && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+   .venv/bin/python -m tools.e2ee_bootstrap          # reads MATRIX_BOT_USER from .env.local
+   ```
+   It asks for the bot's password and uploads a new cross-signing identity.
+   The recovery key goes to `~/fuchikoma-recovery-key.txt` (mode 0600).
+   Nothing secret is printed. If the bot already has cross-signing keys, the
+   tool stops; `--replace` overwrites them. On matrix.org, the replacement
+   has to be approved in a browser, and the tool tells you where.
+   `--check FILE` compares a recovery key with the server without changing
+   anything.
+2. **Store the key (free).** Copy the key file's contents into your password
+   manager and a Runpod secret `matrix_bot_recovery_key`, then delete the file.
+   Optionally add a `matrix_crypto_store_passphrase` secret
+   (`openssl rand -hex 32`).
+3. **New room (free).** In Element, create a new private room with
+   encryption on, and invite the bot. Keep the old room as a fallback until
+   step 5 passes. Encryption can't be turned off once it's on.
+4. **Endpoint env (free).** Set `MATRIX_E2EE=1`,
+   `MATRIX_BOT_RECOVERY_KEY={{ RUNPOD_SECRET_matrix_bot_recovery_key }}`,
+   optionally the passphrase, and `MATRIX_ROOM_ID=<new room id>`. The
+   worker accepts the invite itself, but only to `MATRIX_ROOM_ID` and only
+   from a `MATRIX_HUMAN_USERS` user. The pusher stays the same.
+5. 💲 **Check.** Send `!status`: it should show
+   `e2ee: on, device FKPI…, cross-signed: yes`. Element should show the
+   bot's device as verified and the messages as encrypted. Then send a real
+   prompt.
+
+To go back, unset `MATRIX_E2EE` and point `MATRIX_ROOM_ID` at the old room.
+The plain device's state in `matrix/` is untouched by encrypted mode.
+
 ## Development
 
 ```sh
@@ -169,7 +226,17 @@ docker build --platform linux/amd64 -t fuchikoma-worker:dev worker/
 ```
 
 The worker tests use an in-memory homeserver and a fake `pi` binary, so
-nothing touches the network. The Pi flags used are `--print`, `--no-approve`,
+nothing touches the network. The E2EE integration tests need a throwaway
+local Synapse and are skipped without one:
+
+```sh
+python3 -m venv /tmp/synapse-venv && /tmp/synapse-venv/bin/pip install matrix-synapse
+SYNAPSE_PYTHON=/tmp/synapse-venv/bin/python worker/tests/synapse/start_synapse.sh /tmp/synapse-data
+cd worker && FUCHIKOMA_TEST_HOMESERVER=http://127.0.0.1:8008 \
+  FUCHIKOMA_TEST_REGISTRATION_SECRET=local-test-only python -m pytest -q tests/test_e2ee_synapse.py
+```
+
+CI runs both. The Pi flags used are `--print`, `--no-approve`,
 `--model openrouter/<id>`, `--session <path>` and `--`. They were checked
 against the Pi 1.4.0 docs, and a local run confirmed that one session file
 is created and reused at the given path.
@@ -181,3 +248,7 @@ is created and reused at the given path.
   accepts that too.
 - Whether the Runpod network volume honours chmod/chown. `!status` reports it.
 - Whether matrix.org access tokens expire. Re-login on 401 covers it either way.
+- E2EE against matrix.org and Element. It is tested against Synapse only so
+  far. Two things to check: the MAS identity-reset approval in
+  `tools/e2ee_bootstrap.py`, and that Element shows the bot's device as
+  verified.

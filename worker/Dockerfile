@@ -1,7 +1,8 @@
 # fuchikoma worker: Runpod Serverless CPU image running one Pi turn per message.
 # Build for linux/amd64 (Runpod hosts are x86_64):
 #   docker build --platform linux/amd64 -t fuchikoma-worker:dev worker/
-FROM node:22-bookworm-slim
+# Debian 13 (trixie): Python 3.13, which mindroom-nio (E2EE) needs (>= 3.12).
+FROM node:22-trixie-slim
 
 ARG PI_VERSION=1.4.0
 ARG IMAGE_REVISION=dev
@@ -35,6 +36,8 @@ COPY handler.py /app/handler.py
 COPY core /app/core
 COPY adapters /app/adapters
 COPY templates /app/templates
+# One-time E2EE setup tool (python -m tools.e2ee_bootstrap); not used by jobs.
+COPY tools /app/tools
 
 # /app is root-owned and read-only to pi; the handler itself runs as root so it
 # can read the root-only matrix/ and sessions/ dirs on the volume.

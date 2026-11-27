@@ -63,7 +63,9 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
 
    Free: tests, builds, relay deploys on the free plan, and Matrix API calls.
 4. **Never set Active Workers above 0.** Max workers stays 1.
-5. **Pi never gets Matrix credentials, the push secret, or the Runpod key.**
+5. **Pi never gets Matrix credentials, the push secret, the Runpod key, or
+   the E2EE secrets** (`MATRIX_BOT_RECOVERY_KEY`,
+   `MATRIX_CRYPTO_STORE_PASSPHRASE`, the crypto store).
    - Pi runs as user `pi` via `/usr/sbin/runuser`, with an environment built
      from scratch in `pi_runner.build_env`.
    - Keep that allow-list short. Adding a variable to it is a security
@@ -80,16 +82,24 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
 | `worker/core/state.py` | Volume layout, atomic writes (temp + `os.replace`), `RunLock` (32-min expiry), `handled_ids` (last 500) |
 | `worker/core/pi_runner.py` | Session checkout to `/tmp` → `pi --print` as `pi` → check-in; minimal env; 20-min timeout; `format_reply` |
 | `worker/core/commands.py` | `!new` / `!status` parsing, reply splitting (~16k chars) |
-| `worker/adapters/matrix_plain.py` | Tiny Matrix C-S client: sync, send `m.notice`, typing, password login, pushers; 429 retry; `Unauthorized` on 401 |
+| `worker/adapters/matrix_plain.py` | Tiny Matrix C-S client: sync, send `m.notice`, typing, password login, pushers; 429 retry; `Unauthorized` on 401. `PlainTransport` + `SyncBatch` |
+| `worker/adapters/matrix_e2ee.py` | `EncryptedRoomClient`: mindroom-nio on a background asyncio loop. Same `sync`/`send_notice` as `PlainTransport`; key upkeep, invite accept, self cross-signing, decrypt with one key-wait retry; refuses to send to a room not known as encrypted |
+| `worker/core/e2ee.py` | Encrypted mode per job: crypto store checked out to a root-only `/tmp` dir, checked in after every sync and at the end (even on error); new device id `FKPI…` |
+| `worker/core/crypto_store.py` | `store.fkcs` archive (tar via SQLite backup API, optional AES-GCM + scrypt), 3 rotating backups, corrupt-primary fallback |
+| `worker/core/recovery_key.py` | `MATRIX_BOT_RECOVERY_KEY` = the bot's cross-signing seeds + checksum, base32 (fuchikoma's own format) |
+| `worker/tools/e2ee_bootstrap.py` | Run by the owner, once: create/check the bot's cross-signing identity; writes the recovery key to a 0600 file; prints no secrets |
 | `worker/templates/AGENTS.md` | The deployed Pi agent's instructions (copied into its agent dir every run) |
-| `worker/Dockerfile` | `node:22-bookworm-slim` + python3 venv + `pi@1.4.0` + user `pi` (uid 1001) |
+| `worker/Dockerfile` | `node:22-trixie-slim` (Python 3.13; mindroom-nio needs ≥ 3.12) + python3 venv + `pi@1.4.0` + user `pi` (uid 1001) |
 | `relay/src/index.js` | Push gateway + keepalive cron |
 | `scripts/pusher.py`, `scripts/smoke_test.py`, `scripts/envfile.py` | Stdlib-only ops scripts; read `.env.local`; send an explicit User-Agent |
-| `.github/workflows/ci.yml` | Tests, then builds a linux/amd64 image → `ghcr.io/<owner>/fuchikoma-worker:{latest,sha-…}` |
+| `.github/workflows/ci.yml` | Tests, Synapse-backed E2EE tests, then a linux/amd64 image → `ghcr.io/<owner>/fuchikoma-worker:{latest,sha-…}` (PRs build without pushing) |
 
 Required worker env: `MATRIX_ROOM_ID`, `MATRIX_HUMAN_USERS`,
-`MATRIX_BOT_USER`, `PI_MODEL`. They have no defaults; a job without them
-returns a config error and does nothing. See the README for the full table.
+`MATRIX_BOT_USER`, `PI_MODEL`. They have no defaults; a job without the
+first three returns a config error and does nothing (a missing `PI_MODEL`
+is reported per message). With `MATRIX_E2EE=1`, `MATRIX_BOT_RECOVERY_KEY`
+and `MATRIX_BOT_PASSWORD` are required too. See the README for the full
+table.
 
 ## Testing
 
@@ -97,10 +107,18 @@ returns a config error and does nothing. See the README for the full table.
 cd worker && pip install -r requirements-dev.txt && python -m pytest -q   # in-memory homeserver + fake pi binary
 cd relay && node --test test/*.test.js
 python3 scripts/smoke_test.py relay --bad-secret    # free: expects health 200, notify 401
+# E2EE integration (free, local Synapse; see worker/tests/synapse/start_synapse.sh)
+FUCHIKOMA_TEST_HOMESERVER=http://127.0.0.1:8008 FUCHIKOMA_TEST_REGISTRATION_SECRET=local-test-only \
+  python -m pytest -q tests/test_e2ee_synapse.py
 ```
 
 - Add tests with every behaviour change. Worker tests must stay offline: use
-  `FakeMatrix` and the fake `pi` script, not the network.
+  `FakeMatrix` and the fake `pi` script, not the network. The one exception
+  is `test_e2ee_synapse.py`, which runs against a throwaway local Synapse
+  and is skipped unless one is configured.
+- Never test E2EE with the bot's real token. Its device belongs to the
+  deployed worker, and a `/sync` from anywhere else can use up the room
+  keys sent to that device.
 - **Costs money; ask first:** `smoke_test.py relay` with the real secret
   (wakes Runpod), `smoke_test.py runpod`, and any message to the live room
   that reaches Pi.
@@ -150,6 +168,19 @@ if you bump `PI_VERSION`.
 - **First run with no `next_batch`** answers only messages from the last
   10 min (`FIRST_RUN_WINDOW_SECONDS`).
 
+## E2EE facts this code depends on (mindroom-nio 1.4.4)
+
+- `AsyncClient.ensure_cross_signing()` signs the current device with the
+  self-signing seed from `<store>/<user>_cross_signing.json`. With
+  `uploaded: true` in that file it never uploads keys, so it needs no
+  password or other UIA.
+- The homeserver refuses new device keys for a device id that already has
+  keys. A lost store therefore always means a new device.
+- Decrypted events keep `event_id`/`sender`/`origin_server_ts` in `.source`.
+  An `m.notice` decodes as `RoomMessageNotice`, not `RoomMessageText`.
+- `ErrorResponse.status_code` is the Matrix errcode (e.g. `M_UNKNOWN_TOKEN`),
+  not the HTTP status.
+
 ## Not yet verified
 
 - Whether matrix.org forwards `data.secret` to the gateway. A path-suffix
@@ -157,15 +188,18 @@ if you bump `PI_VERSION`.
 - Whether the volume honours chmod/chown. `!status` shows "secrets dir
   private: yes/NO".
 - Whether matrix.org access tokens expire. Re-login on 401 covers it.
+- E2EE on matrix.org/Element: the MAS `org.matrix.cross_signing_reset`
+  approval in the bootstrap tool, and Element showing the bot as verified.
+  Tested against Synapse only.
 
 ## Roadmap
 
-1. **Next: end-to-end encryption** (`docs/plan.md` Part B):
-   - a vodozemac-based client
-   - bot cross-signing via `MATRIX_BOT_RECOVERY_KEY`
-   - a SQLite crypto store checked in and out of `/tmp`, with rotating backups
-   - server-side key backup
-   - a new encrypted room
+1. **Now: end-to-end encryption** (`docs/plan.md` Part B,
+   `docs/e2ee-spike.md`). Built and tested against Synapse, behind
+   `MATRIX_E2EE=1`. Still to do: bootstrap the real bot, then deploy to a new
+   encrypted room and run the B6 checks there. Not done yet: server-side key
+   backup, sharing keys only with cross-signed owner devices, and deleting
+   stale bot devices.
 
    Encryption can be turned on for a room later but never turned off.
 2. Later (Part C):
