@@ -72,7 +72,7 @@ def test_command_runuser_and_no_secret_in_argv(tmp_path):
     cfg = PiConfig(model="anthropic/claude-x", run_as="pi", thinking="low")
     env = build_env(Volume(tmp_path), cfg, SECRET_ENV)
     cmd = build_command(cfg, tmp_path / "s.jsonl", "-starts with dash", env)
-    assert cmd[:4] == ["runuser", "-u", "pi", "--"]
+    assert cmd[:4] == ["/usr/sbin/runuser", "-u", "pi", "--"]
     assert "--print" in cmd and "--no-approve" in cmd
     assert cmd[cmd.index("--model") + 1] == "openrouter/anthropic/claude-x"
     assert cmd[-2:] == ["--", "-starts with dash"]

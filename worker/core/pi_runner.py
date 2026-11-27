@@ -121,10 +121,11 @@ def build_command(cfg: PiConfig, session_path: Path, prompt: str, env: dict[str,
     pi_cmd += ["--", prompt]
     if not cfg.run_as:
         return pi_cmd
-    # runuser may reset HOME/PATH; `env` re-applies them explicitly. The model
-    # key travels through the inherited environment, never argv.
+    # runuser lives in /usr/sbin (not in Pi's minimal PATH) and may reset
+    # HOME/PATH; `env` re-applies them explicitly. The model key travels
+    # through the inherited environment, never argv.
     pinned = [f"{k}={env[k]}" for k in ("HOME", "PATH", "PI_CODING_AGENT_DIR") if k in env]
-    return ["runuser", "-u", cfg.run_as, "--", "/usr/bin/env", *pinned, *pi_cmd]
+    return ["/usr/sbin/runuser", "-u", cfg.run_as, "--", "/usr/bin/env", *pinned, *pi_cmd]
 
 
 def install_agents_md(volume: Volume, template: Path, uid_gid: tuple[int, int] | None) -> None:
