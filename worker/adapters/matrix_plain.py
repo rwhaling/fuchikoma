@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -147,6 +148,48 @@ def pusher_body(url: str, secret: str, pushkey: str = PUSHER_KEY, app_id: str = 
         "lang": "en",
         "data": {"url": url, "format": "event_id_only", "secret": secret},
     }
+
+
+@dataclass
+class SyncBatch:
+    """One sync's worth of timeline events for the configured room."""
+
+    events: list[dict]
+    next_batch: str | None
+    limited: bool
+
+
+class PlainTransport:
+    """The unencrypted room: sync and send go straight through MatrixClient.
+
+    The encrypted adapter (matrix_e2ee.EncryptedRoomClient) has the same
+    methods, so the Bot doesn't care which one it has.
+    """
+
+    def __init__(self, client: MatrixClient, room_id: str):
+        self.client = client
+        self.room_id = room_id
+        self.filter = sync_filter(room_id)
+
+    def open(self) -> None:
+        pass
+
+    def sync(self, since: str | None) -> SyncBatch:
+        resp = self.client.sync(since, self.filter, 0)
+        events, limited = room_messages(resp, self.room_id)
+        return SyncBatch(events, resp.get("next_batch"), limited)
+
+    def send_notice(self, room_id: str, body: str, txn_id: str | None = None) -> str:
+        return self.client.send_notice(room_id, body, txn_id)
+
+    def set_token(self, token: str) -> None:
+        pass  # shares the MatrixClient, whose token the Bot updates
+
+    def close(self) -> None:
+        pass
+
+    def info(self) -> dict:
+        return {}
 
 
 def room_messages(sync_response: dict, room_id: str) -> tuple[list[dict], bool]:

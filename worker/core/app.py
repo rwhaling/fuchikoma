@@ -5,6 +5,11 @@
     -> save handled_ids per message -> save next_batch after the batch
     -> re-sync up to MAX_RESYNC times -> unlock
 
+With MATRIX_E2EE=1 the same loop runs against an encrypted room: the crypto
+store is checked out of matrix/e2ee/ into a private temp dir first, the
+Matrix device is a separate one (matrix/e2ee/device_id), and sync/send go
+through adapters.matrix_e2ee (see core/e2ee.py).
+
 The sync position is saved only after a whole batch is handled, so a crash
 mid-batch re-delivers the unhandled messages next time; handled_ids stops
 the ones already answered from being answered twice.
@@ -23,14 +28,14 @@ from typing import Callable
 from adapters.matrix_plain import (
     MatrixClient,
     MatrixError,
+    PlainTransport,
     Unauthorized,
     pusher_body,
-    room_messages,
-    sync_filter,
 )
 
 from . import commands
 from .pi_runner import PiConfig, PiResult, _lookup_user, format_reply, install_agents_md, run_turn
+from .recovery_key import RecoveryKey, RecoveryKeyError
 from .state import LockBusy, RunLock, Volume
 
 SECRET_ENV_NAMES = (
@@ -44,6 +49,13 @@ SECRET_ENV_NAMES = (
 )
 
 REQUIRED_ENV = ("MATRIX_ROOM_ID", "MATRIX_HUMAN_USERS", "MATRIX_BOT_USER")
+REQUIRED_E2EE_ENV = ("MATRIX_BOT_RECOVERY_KEY", "MATRIX_BOT_PASSWORD")
+
+UNDECRYPTABLE_NOTICE = "⚠️ I couldn't decrypt one of your messages. Please send it again."
+
+
+def _truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 class ConfigError(Exception):
@@ -67,6 +79,8 @@ class Settings:
     typing_refresh: float = 45.0
     reply_limit: int = 16000
     relay_push_url: str | None = None
+    e2ee: bool = False
+    recovery_key: RecoveryKey | None = None
     pi: PiConfig = field(default_factory=PiConfig)
 
     @classmethod
@@ -77,17 +91,29 @@ class Settings:
         if missing:
             raise ConfigError(f"missing required setting(s): {', '.join(missing)}")
         humans = tuple(u.strip() for u in env["MATRIX_HUMAN_USERS"].split(",") if u.strip())
+        e2ee = _truthy(env.get("MATRIX_E2EE"))
+        recovery = None
+        if e2ee:
+            missing = [n for n in REQUIRED_E2EE_ENV if not env.get(n, "").strip()]
+            if missing:
+                raise ConfigError(f"MATRIX_E2EE is on but missing: {', '.join(missing)}")
+            try:
+                recovery = RecoveryKey.decode(env["MATRIX_BOT_RECOVERY_KEY"])
+            except RecoveryKeyError as e:
+                raise ConfigError(f"MATRIX_BOT_RECOVERY_KEY: {e}") from None
         return cls(
             homeserver=env.get("MATRIX_HOMESERVER", cls.homeserver),
             room_id=env["MATRIX_ROOM_ID"].strip(),
             human_users=humans,
             bot_user=env["MATRIX_BOT_USER"].strip(),
             device_id=env.get("MATRIX_DEVICE_ID", cls.device_id),
-            device_display_name=env.get("MATRIX_DEVICE_ID", cls.device_display_name),
+            device_display_name=env.get("MATRIX_DEVICE_DISPLAY_NAME", cls.device_display_name),
             volume_root=Path(env.get("VOLUME_ROOT", "/runpod-volume")),
             first_run_window=float(env.get("FIRST_RUN_WINDOW_SECONDS", 600)),
             max_resync=int(env.get("MAX_RESYNC", 3)),
             relay_push_url=env.get("RELAY_PUSH_URL") or None,
+            e2ee=e2ee,
+            recovery_key=recovery,
             pi=PiConfig.from_env(env),
         )
 
@@ -151,6 +177,8 @@ class Bot:
         pi_turn: Callable[[Volume, str], PiResult] | None = None,
         now: Callable[[], float] = time.time,
         job_id: str = "local",
+        e2ee_client_factory: Callable[..., object] | None = None,
+        tmp_root: str | None = None,
     ):
         self.s = settings
         self.env = env
@@ -161,11 +189,22 @@ class Bot:
         self.client = client or MatrixClient(settings.homeserver, None)
         self.pi_turn = pi_turn or (lambda vol, prompt: run_turn(vol, prompt, self.s.pi, self.env))
         self.stats = {"handled": 0, "pi_turns": 0, "syncs": 0, "errors": []}
+        # Plain mode keeps token/device/next_batch in matrix/; encrypted mode
+        # uses its own device and keeps them in matrix/e2ee/.
+        self.auth = self.volume.auth(e2ee=settings.e2ee)
+        self.transport = None
+        self.e2ee_job = None
+        self.e2ee_client_factory = e2ee_client_factory
+        self.tmp_root = tmp_root
 
     # --- auth ------------------------------------------------------------
 
     def pick_token(self) -> None:
-        token = self.volume.get_token() or self.env.get("MATRIX_ACCESS_TOKEN")
+        token = self.auth.get_token()
+        if not token and not self.s.e2ee:
+            # MATRIX_ACCESS_TOKEN belongs to the plain device; encrypted mode
+            # always logs in its own device with the password.
+            token = self.env.get("MATRIX_ACCESS_TOKEN")
         self.client.token = token
         self.scrub.add(token)
         if not token:
@@ -175,12 +214,21 @@ class Bot:
         password = self.env.get("MATRIX_BOT_PASSWORD")
         if not password:
             raise Unauthorized(401, "M_UNKNOWN_TOKEN", "token rejected and MATRIX_BOT_PASSWORD is not set")
-        device_id = self.volume.get_device_id() or self.s.device_id
+        if self.s.e2ee:
+            from .e2ee import new_device_id
+
+            device_id = self.auth.get_device_id() or new_device_id()
+            display = f"{self.s.device_display_name} (e2ee)"
+        else:
+            device_id = self.auth.get_device_id() or self.s.device_id
+            display = self.s.device_display_name
         log(f"logging in with password (device {device_id})")
-        data = self.client.login_password(self.s.bot_user, password, device_id, self.s.device_display_name)
-        self.volume.set_token(data["access_token"])
-        self.volume.set_device_id(data.get("device_id", device_id))
+        data = self.client.login_password(self.s.bot_user, password, device_id, display)
+        self.auth.set_token(data["access_token"])
+        self.auth.set_device_id(data.get("device_id", device_id))
         self.scrub.add(data["access_token"])
+        if self.transport is not None:
+            self.transport.set_token(data["access_token"])
 
     def call(self, fn: Callable, *args, **kwargs):
         """Run a Matrix call, re-logging in once on 401."""
@@ -223,31 +271,95 @@ class Bot:
             return {"status": "busy", "lock_age_seconds": round(e.age_seconds)}
         try:
             install_agents_md(self.volume, TEMPLATE_AGENTS_MD, pi_ids)
-            self.pick_token()
+            if self.s.e2ee:
+                self._open_e2ee()
+            else:
+                self.pick_token()
+                self.transport = PlainTransport(self.client, self.s.room_id)
             self.ensure_pusher()
             self._sync_rounds()
             return {"status": "ok", "reason": reason, **self.stats}
         finally:
+            self._close_transport()
             lock.release()
 
+    # --- encrypted mode --------------------------------------------------
+
+    def _open_e2ee(self) -> None:
+        from .e2ee import E2EEJob
+
+        job = E2EEJob(self.volume, self.env.get("MATRIX_CRYPTO_STORE_PASSPHRASE"), tmp_root=self.tmp_root)
+        self.e2ee_job = job
+        res = job.check_out()
+        for problem in res.problems:
+            log(f"crypto store: skipped {problem}")
+        if res.source is None or not self.auth.get_device_id():
+            # No usable store: this device's keys are gone. The server still
+            # holds its old public keys and won't accept new ones for the same
+            # device id, so start a new device (password login; cross-signed
+            # from MATRIX_BOT_RECOVERY_KEY on the first sync).
+            if self.auth.get_device_id():
+                log("crypto store lost; starting a new device")
+                self.stats["new_device"] = True
+            self.auth.forget_device()
+            job.discard_store()
+        elif res.source != "store.fkcs":
+            log(f"crypto store restored from {res.source}")
+            self.stats["store_restored_from"] = res.source
+        self.pick_token()
+        factory = self.e2ee_client_factory or _default_e2ee_client
+        self.transport = factory(
+            homeserver=self.s.homeserver,
+            user_id=self.s.bot_user,
+            device_id=self.auth.get_device_id(),
+            access_token=self.client.token,
+            store_dir=job.dir,
+            room_id=self.s.room_id,
+            human_users=self.s.human_users,
+            recovery=self.s.recovery_key,
+        )
+        self.transport.open()
+
+    def _flush_store(self) -> None:
+        if self.e2ee_job is not None:
+            self.e2ee_job.check_in()
+
+    def _close_transport(self) -> None:
+        try:
+            if self.transport is not None:
+                try:
+                    self.transport.close()
+                except Exception as e:  # never lose the store over a close error
+                    log(f"transport close failed: {type(e).__name__}")
+            if self.e2ee_job is not None:
+                try:
+                    self.e2ee_job.check_in()
+                finally:
+                    self.e2ee_job.cleanup()
+        finally:
+            self.transport = None
+            self.e2ee_job = None
+
+    # --- main loop (continued) -------------------------------------------
+
     def _sync_rounds(self) -> None:
-        filt = sync_filter(self.s.room_id)
         for round_no in range(1 + self.s.max_resync):
-            since = self.volume.get_next_batch()
-            resp = self.call(self.client.sync, since, filt, 0)
+            since = self.auth.get_next_batch()
+            batch = self.call(self.transport.sync, since)
             self.stats["syncs"] += 1
-            events, limited = room_messages(resp, self.s.room_id)
-            if limited:
+            # Persist room keys received by this sync before any long Pi turn.
+            self._flush_store()
+            if batch.limited:
                 log("timeline was limited; older messages in the gap are skipped")
             first_run = since is None
-            todo = self._select(events, first_run)
+            todo = self._select(batch.events, first_run)
             for ev in todo:
                 self._handle(ev)
                 self.volume.add_handled_id(ev["event_id"])
                 self.stats["handled"] += 1
             # Whole batch handled: now it is safe to advance.
-            if resp.get("next_batch"):
-                self.volume.set_next_batch(resp["next_batch"])
+            if batch.next_batch:
+                self.auth.set_next_batch(batch.next_batch)
             if not todo:
                 break
 
@@ -256,25 +368,34 @@ class Bot:
         cutoff_ms = (self.now() - self.s.first_run_window) * 1000
         out = []
         for ev in events:
+            if ev.get("sender") not in self.s.human_users:
+                continue
+            if ev.get("event_id") in handled:
+                continue
+            if first_run and ev.get("origin_server_ts", 0) < cutoff_ms:
+                continue
+            if ev.get("fuchikoma_undecryptable"):
+                out.append(ev)  # answered with a "please resend" notice
+                continue
             content = ev.get("content") or {}
             if ev.get("type") != "m.room.message":
-                continue
-            if ev.get("sender") not in self.s.human_users:
                 continue
             if content.get("msgtype") != "m.text" or not isinstance(content.get("body"), str):
                 continue
             if (content.get("m.relates_to") or {}).get("rel_type") == "m.replace":
                 continue  # edits; the MVP ignores them
-            if ev.get("event_id") in handled:
-                continue
-            if first_run and ev.get("origin_server_ts", 0) < cutoff_ms:
-                continue
             out.append(ev)
         return out
 
     def _handle(self, ev: dict) -> None:
-        body = ev["content"]["body"]
         event_id = ev["event_id"]
+        if ev.get("fuchikoma_undecryptable"):
+            log(f"could not decrypt {event_id}")
+            self.stats.setdefault("undecryptable", 0)
+            self.stats["undecryptable"] += 1
+            self.reply(event_id, UNDECRYPTABLE_NOTICE)
+            return
+        body = ev["content"]["body"]
         cmd = commands.parse(body)
         if cmd and cmd.name == "new":
             archived = self.volume.archive_session(self.now())
@@ -298,7 +419,7 @@ class Bot:
         for i, part in enumerate(parts):
             if len(parts) > 1:
                 part = f"{part}\n\n({i + 1}/{len(parts)})"
-            self.call(self.client.send_notice, self.s.room_id, part, f"{event_id}-{i}")
+            self.call(self.transport.send_notice, self.s.room_id, part, f"{event_id}-{i}")
 
     def status_text(self) -> str:
         v = self.volume
@@ -321,10 +442,33 @@ class Bot:
         except OSError:
             pass
         lines.append(f"• secrets dir private: {'yes' if v.permissions_ok() else 'NO'}")
+        lines.append(self._e2ee_status_line())
         lines.append(f"• handled ids remembered: {len(v.get_handled_ids())}")
         worker = self.env.get("RUNPOD_POD_ID", "local")
         lines.append(f"• worker: {worker}, job {self.job_id}, image {self.env.get('IMAGE_REVISION', 'dev')}")
         return "\n".join(lines)
+
+
+    def _e2ee_status_line(self) -> str:
+        if not self.s.e2ee:
+            return "• e2ee: off"
+        info = self.transport.info() if self.transport is not None else {}
+        job = self.e2ee_job.status() if self.e2ee_job is not None else {}
+        signed = {"already_signed": "yes", "device_signed": "yes", "uploaded_and_signed": "yes"}.get(
+            info.get("cross_signing", ""), f"NO ({info.get('cross_signing', 'unknown')})"
+        )
+        source = job.get("store_source") or "new"
+        return (
+            f"• e2ee: on, device {info.get('device_id', '?')}, cross-signed: {signed}, "
+            f"store: {source} ({job.get('backups', 0)} backups, "
+            f"{'encrypted at rest' if job.get('sealed') else 'not encrypted at rest'})"
+        )
+
+
+def _default_e2ee_client(**kwargs):
+    from adapters.matrix_e2ee import EncryptedRoomClient
+
+    return EncryptedRoomClient(**kwargs)
 
 
 def _ago(seconds: float) -> str:
