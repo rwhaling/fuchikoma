@@ -18,10 +18,12 @@ RUN python3 -m venv /opt/fuchikoma-venv \
 
 # Detect where the base image keeps ComfyUI and its Python at build time.
 RUN /opt/fuchikoma-venv/bin/python - <<'EOF'
-import json, shutil
+import json, os, shutil
 from pathlib import Path
 
 candidates = [
+    Path("/opt/comfyui-baked/ComfyUI"),
+    Path("/opt/comfyui-baked"),
     Path("/runpod-slim/ComfyUI"),
     Path("/comfyui"),
     Path("/workspace/runpod-slim/ComfyUI"),
@@ -29,15 +31,22 @@ candidates = [
 ]
 comfy_dir = next((p for p in candidates if (p / "main.py").exists()), None)
 if comfy_dir is None:
-    hits = [p.parent for p in Path("/").glob("**/ComfyUI/main.py")]
-    if not hits:
-        raise SystemExit("ERROR: could not find ComfyUI/main.py in base image")
-    comfy_dir = hits[0]
+    for root in ("/opt", "/runpod-slim", "/workspace", "/root"):
+        if not os.path.isdir(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            if "main.py" in fns and "nodes.py" in fns:
+                comfy_dir = Path(dp)
+                break
+        if comfy_dir:
+            break
+if comfy_dir is None:
+    raise SystemExit("ERROR: could not find ComfyUI main.py in base image")
 
 py_candidates = [
     comfy_dir / ".venv/bin/python",
     comfy_dir / "venv/bin/python",
-    Path("/opt/venv/bin/python"),
+    Path("/usr/bin/python3.12"),
     Path(shutil.which("python3") or "/usr/bin/python3"),
 ]
 py_bin = next((str(p) for p in py_candidates if p.exists()), "/usr/bin/python3")
