@@ -63,6 +63,8 @@ worker/
   tests/                     pytest (no network), plus Synapse-backed E2EE tests
 relay/
   src/index.js, wrangler.toml, test/   Cloudflare Worker + node:test tests
+image-worker/                GPU ComfyUI worker on its own endpoint/volume (see image-worker/README.md);
+                             not yet wired into the chat
 scripts/
   pusher.py                  list / set / delete the bot's pusher (stdlib only)
   smoke_test.py              relay and runpod smoke tests (stdlib only)

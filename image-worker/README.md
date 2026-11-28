@@ -11,8 +11,13 @@ Reads models from `/runpod-volume/models/` and writes full-resolution outputs to
 - `list_models` — lists files under `/runpod-volume/models/*` and volume disk space.
 - `inspect` — `list_models` + ComfyUI `system_stats` and available node class names.
 - `run_batch` *(default)* — runs a `jobs: [{id, workflow}]` array in one warm GPU pass, saves full-res PNGs + `manifest.jsonl` under `/runpod-volume/outputs/<run_id>/`, and returns `contact_sheet_b64` (and `previews` when ≤ 4 jobs).
+  - The whole job runs within `JOB_BUDGET_SECONDS` (default 540; keep it under the endpoint's execution timeout), counted from job start, ComfyUI startup included. Each workflow gets `min(job_timeout_seconds, time left)`.
+  - A workflow that fails or times out goes into `errors` and the batch carries on; a timed-out one is interrupted in ComfyUI. Workflows that no longer fit go into `skipped`. Either case sets `partial: true`, and the response still carries what did finish.
 - `fetch_image` — returns a single saved image from `/runpod-volume/outputs/<file>` (JPEG preview by default, or `raw: true` for PNG).
-- `download_model` — downloads an `https://` model/LoRA URL into `/runpod-volume/models/<folder>/<filename>` atomically (optional `bearer_token_env` for gated downloads).
+- `download_model` — downloads an `https://` model/LoRA URL into `/runpod-volume/models/<folder>/<filename>` atomically.
+  - For gated downloads, `bearer_token_env` may name only a token from `TOKEN_HOSTS` in `handler.py`: `HF_TOKEN` (sent only to huggingface.co / hf.co) or `CIVITAI_TOKEN` (civitai.com). The worker refuses any other name or host before sending anything.
+  - The token is never forwarded across a redirect.
+  - To add a source, edit `TOKEN_HOSTS`. Never pass a variable name through from a caller.
 
 ## Recommended Runpod Serverless settings
 

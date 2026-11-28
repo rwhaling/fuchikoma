@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from comfy_client import (  # noqa: E402
     MODEL_FOLDERS,
     ComfyClient,
     ComfyError,
+    ComfyTimeout,
     atomic_write_bytes,
     b64_bytes,
     build_contact_sheet,
@@ -49,6 +51,20 @@ COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 EXTRA_PATHS_CFG = Path(os.environ.get("EXTRA_MODEL_PATHS_CONFIG", "/app/extra_model_paths.yaml"))
 MIN_FREE_GB = float(os.environ.get("MIN_FREE_GB", "2.0"))
 MAX_PREVIEW_IMAGES = 4
+# Wall-clock budget for one job, counted from when the job starts (so ComfyUI's
+# startup counts). Keep it under the endpoint's execution timeout (600 s
+# recommended) with room to save and return results.
+JOB_BUDGET_SECONDS = float(os.environ.get("JOB_BUDGET_SECONDS", "540"))
+MIN_SECONDS_PER_JOB = 30.0
+
+# Download tokens a caller may ask for, by environment variable name, and the
+# only hosts (or their subdomains) each one is ever sent to. A caller can't
+# name any other variable: this worker's environment may hold other secrets.
+# To add a source, add it here, not in the job input.
+TOKEN_HOSTS: dict[str, tuple[str, ...]] = {
+    "HF_TOKEN": ("huggingface.co", "hf.co"),
+    "CIVITAI_TOKEN": ("civitai.com",),
+}
 
 _comfy_proc: subprocess.Popen | None = None
 
@@ -137,7 +153,18 @@ def handle_run_batch(
     client: ComfyClient,
     outputs_root: Path,
     volume_root: Path,
+    deadline: float | None = None,
+    clock=time.monotonic,
 ) -> dict[str, Any]:
+    """Run the batch in order within the job's time budget.
+
+    Each workflow gets min(job_timeout_seconds, time left). A workflow that
+    fails or times out is recorded in `errors` (a timed-out one is interrupted
+    in ComfyUI) and the batch carries on; once less than MIN_SECONDS_PER_JOB is
+    left, the remaining ids are listed in `skipped`. Either sets `partial`.
+    """
+    if deadline is None:
+        deadline = clock() + JOB_BUDGET_SECONDS
     jobs = inp.get("jobs")
     if not isinstance(jobs, list) or not jobs:
         raise ValueError("run_batch requires a non-empty 'jobs' list")
@@ -158,6 +185,8 @@ def handle_run_batch(
     tile_width = int(inp.get("tile_width", 384))
 
     results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    skipped: list[str] = []
     sheet_items: list[tuple[str, Path]] = []
     previews: list[dict[str, Any]] = []
     manifest_path = run_dir / "manifest.jsonl"
@@ -165,10 +194,27 @@ def handle_run_batch(
     for idx, item in enumerate(jobs, 1):
         if not isinstance(item, dict) or not isinstance(item.get("workflow"), dict):
             raise ValueError(f"job {idx} must be a dict containing 'workflow'")
-        jid = _clean_id(str(item.get("id") or f"job_{idx:03d}"))
-        t0 = time.monotonic()
-        imgs = client.run_workflow(item["workflow"], timeout=per_job_timeout)
-        elapsed = round(time.monotonic() - t0, 1)
+    ids = [_clean_id(str(item.get("id") or f"job_{idx:03d}")) for idx, item in enumerate(jobs, 1)]
+
+    for idx, (item, jid) in enumerate(zip(jobs, ids), 1):
+        remaining = deadline - clock()
+        if remaining < MIN_SECONDS_PER_JOB:
+            skipped = ids[idx - 1 :]
+            log(f"time budget used up; skipping {len(skipped)} job(s)")
+            break
+        t0 = clock()
+        try:
+            imgs = client.run_workflow(item["workflow"], timeout=min(per_job_timeout, remaining))
+        except ComfyError as e:
+            if isinstance(e, ComfyTimeout):
+                try:
+                    client.interrupt()
+                except ComfyError:
+                    pass
+            errors.append({"id": jid, "error": str(e)[:500], "timed_out": isinstance(e, ComfyTimeout)})
+            log(f"[{idx}/{len(jobs)}] {jid} failed: {e}")
+            continue
+        elapsed = round(clock() - t0, 1)
         saved_rel: list[str] = []
         for k, (orig_name, raw_bytes) in enumerate(imgs):
             ext = Path(orig_name).suffix.lower() or ".png"
@@ -202,6 +248,10 @@ def handle_run_batch(
         "results": results,
         "disk": disk_summary(volume_root),
     }
+    if errors or skipped:
+        out["partial"] = True
+        out["errors"] = errors
+        out["skipped"] = skipped
     if want_contact_sheet and sheet_items:
         sheet_bytes = build_contact_sheet(sheet_items, tile_width=tile_width)
         sheet_path = run_dir / "contact_sheet.jpg"
@@ -243,6 +293,8 @@ def handle_download_model(inp: dict[str, Any], models_root: Path, volume_root: P
     if not url.startswith("https://"):
         raise ValueError("url must start with https://")
 
+    # Check the token rules before touching the disk or the network.
+    token = _download_token(inp.get("bearer_token_env"), url)
     dest = safe_subpath(models_root / folder, filename)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not inp.get("overwrite"):
@@ -253,19 +305,10 @@ def handle_download_model(inp: dict[str, Any], models_root: Path, volume_root: P
             "size_mb": round(dest.stat().st_size / (1024 * 1024), 1),
         }
 
-    headers = {"User-Agent": "fuchikoma-image/1.0"}
-    token_env = inp.get("bearer_token_env")
-    if token_env:
-        tok = os.environ.get(str(token_env))
-        if tok:
-            headers["Authorization"] = f"Bearer {tok}"
-
     fd, tmp = tempfile.mkstemp(prefix=f".{filename}.", dir=str(dest.parent))
     os.close(fd)
     try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as out:
-            shutil.copyfileobj(r, out, length=1 << 20)
+        download_to(url, Path(tmp), token)
         os.replace(tmp, dest)
     except BaseException:
         try:
@@ -283,13 +326,48 @@ def handle_download_model(inp: dict[str, Any], models_root: Path, volume_root: P
     }
 
 
+def _host_allowed(host: str, allowed: tuple[str, ...]) -> bool:
+    host = host.lower().rstrip(".")
+    return any(host == a or host.endswith("." + a) for a in allowed)
+
+
+def _download_token(token_env: Any, url: str) -> str | None:
+    """The token for this download, or None. Refuses unknown variable names
+    and hosts that token isn't meant for, before anything is sent."""
+    if not token_env:
+        return None
+    name = str(token_env)
+    if name not in TOKEN_HOSTS:
+        raise ValueError(f"bearer_token_env must be one of {sorted(TOKEN_HOSTS)}")
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if not _host_allowed(host, TOKEN_HOSTS[name]):
+        raise ValueError(f"{name} is only sent to {', '.join(TOKEN_HOSTS[name])}, not {host!r}")
+    token = os.environ.get(name)
+    if not token:
+        raise ValueError(f"{name} is not set on this endpoint")
+    return token
+
+
+def download_to(url: str, path: Path, token: str | None = None, timeout: float = 600) -> None:
+    """Stream `url` into `path`. The token is an *unredirected* header, so it
+    is sent to `url`'s host only and never follows a redirect elsewhere (Hugging
+    Face redirects to a CDN with a pre-signed URL that needs no token)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "fuchikoma-image/1.0"})
+    if token:
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(path, "wb") as out:
+        shutil.copyfileobj(r, out, length=1 << 20)
+
+
 def dispatch(
     job: dict[str, Any],
     *,
     client: ComfyClient | None = None,
     volume_root: Path = VOLUME_ROOT,
+    clock=time.monotonic,
 ) -> dict[str, Any]:
     inp = job.get("input") or {}
+    deadline = clock() + JOB_BUDGET_SECONDS
     action = str(inp.get("action") or "run_batch")
     models_root = volume_root / "models"
     outputs_root = volume_root / "outputs"
@@ -301,7 +379,7 @@ def dispatch(
     if action == "inspect":
         return handle_inspect(comfy, models_root, volume_root)
     if action == "run_batch":
-        return handle_run_batch(inp, comfy, outputs_root, volume_root)
+        return handle_run_batch(inp, comfy, outputs_root, volume_root, deadline=deadline, clock=clock)
     if action == "fetch_image":
         return handle_fetch_image(inp, outputs_root)
     if action == "download_model":

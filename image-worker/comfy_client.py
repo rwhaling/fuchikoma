@@ -35,6 +35,10 @@ class ComfyError(RuntimeError):
     pass
 
 
+class ComfyTimeout(ComfyError):
+    pass
+
+
 def safe_subpath(root: Path, rel: str) -> Path:
     """Resolve `rel` strictly inside `root`, rejecting traversal or absolute paths."""
     if not rel or rel.startswith("/") or "\\" in rel:
@@ -162,6 +166,11 @@ class ComfyClient:
     def system_stats(self) -> dict:
         return self._req("/system_stats", timeout=15.0)
 
+    def interrupt(self) -> None:
+        """Stop the prompt ComfyUI is executing (after a timeout), so it
+        doesn't hold up the next one."""
+        self._req("/interrupt", {}, timeout=15.0)
+
     def object_info_summary(self) -> list[str]:
         data = self._req("/object_info", timeout=30.0) or {}
         return sorted(data.keys())
@@ -189,7 +198,7 @@ class ComfyClient:
                     break
             time.sleep(poll)
         if outputs is None:
-            raise ComfyError(f"prompt {prompt_id} timed out after {timeout:.0f}s")
+            raise ComfyTimeout(f"prompt {prompt_id} timed out after {timeout:.0f}s")
 
         images: list[tuple[str, bytes]] = []
         for node_out in outputs.values():
