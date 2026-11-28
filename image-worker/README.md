@@ -1,6 +1,8 @@
-# fuchikoma-image
+# image-worker
 
-Generic Runpod Serverless GPU wrapper around `runpod/comfyui:1.3.3-comfyuiv0.30.0-cuda13.0`.
+The GPU side of fuchikoma (formerly the separate `fuchikoma-image` repo; the
+image is still published as `ghcr.io/<owner>/fuchikoma-image`). A generic
+Runpod Serverless GPU wrapper around `runpod/comfyui:1.3.3-comfyuiv0.30.0-cuda13.0`.
 
 Reads models from `/runpod-volume/models/` and writes full-resolution outputs to `/runpod-volume/outputs/<run_id>/`, returning compact JPEG contact sheets and previews in the job response.
 
@@ -21,7 +23,7 @@ Reads models from `/runpod-volume/models/` and writes full-resolution outputs to
 ## Development
 
 ```bash
-cd worker
+cd image-worker
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
 PYTHONPATH=. .venv/bin/pytest -q
 ```

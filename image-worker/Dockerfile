@@ -1,6 +1,6 @@
 # fuchikoma-image: Runpod Serverless GPU wrapper around official Runpod ComfyUI.
 # Build for linux/amd64:
-#   docker build --platform linux/amd64 -t ghcr.io/<owner>/fuchikoma-image:dev worker/
+#   docker build --platform linux/amd64 -t ghcr.io/<owner>/fuchikoma-image:dev image-worker/
 FROM runpod/comfyui:1.3.3-comfyuiv0.30.0-cuda13.0
 
 ARG IMAGE_REVISION=dev

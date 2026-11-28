@@ -1,10 +1,13 @@
 name: ci
 
 on:
+  # image-worker/ has its own workflow (image-worker.yml).
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["image-worker/**", ".github/workflows/image-worker.yml"]
   pull_request:
+    paths-ignore: ["image-worker/**", ".github/workflows/image-worker.yml"]
   workflow_dispatch:
 
 permissions:
