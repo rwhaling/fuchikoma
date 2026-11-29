@@ -22,8 +22,12 @@ You (Element)                matrix.org                 Cloudflare Worker       
   reports worker info. Everything else is one Pi turn, replied as `m.notice`.
 - **docs/architecture.md** maps every component, the message path, trust
   boundaries and which secrets each part holds.
-- **docs/plan.md** is the full design and implementation plan. It includes
-  the end-to-end encryption phase (Part B) and future work (Part C).
+- **docs/agent-bootstrap.md** walks through using a local coding agent (Pi or
+  Claude Code + Runpod MCP) to bootstrap a deployment and develop private Task
+  Capsules cleanly outside this repo.
+- **docs/plan.md** is the original design and implementation plan (historical
+  reference; Part A is implemented and Part B mostly — no server-side room-key
+  backup).
 
 The MVP room is unencrypted. End-to-end encryption is built but off by
 default (`MATRIX_E2EE=1`). See [Turning on encryption](#turning-on-encryption)
@@ -58,20 +62,24 @@ worker/
   core/e2ee.py               encrypted mode per job: crypto store check-out/in
   core/crypto_store.py       sealed store archive on the volume, rotating backups
   core/recovery_key.py       MATRIX_BOT_RECOVERY_KEY format
+  core/images.py             root-side image broker (Unix socket, caps, local browse)
   adapters/matrix_plain.py   tiny Matrix C-S client (sync, send, typing, login, pushers)
   adapters/matrix_e2ee.py    encrypted room via mindroom-nio (vodozemac)
   tools/e2ee_bootstrap.py    one-time: create the bot's cross-signing identity
+  tools/fuchikoma_image.py   Pi's stdlib CLI (status, models, run, ls, fetch, fetch-batch)
+  tools/encode_preview.py    unprivileged subprocess JPEG encoder (shared-volume mode)
   templates/AGENTS.md        Pi's instructions, copied into its agent dir each run
   tests/                     pytest (no network), plus Synapse-backed E2EE tests
 relay/
   src/index.js, wrangler.toml, test/   Cloudflare Worker + node:test tests
-image-worker/                GPU ComfyUI worker on its own endpoint/volume (see image-worker/README.md)
+image-worker/                GPU ComfyUI worker on its own endpoint (see image-worker/README.md)
 contracts/image-worker/      example payloads both workers test against (docs/image-api.md)
 scripts/
   pusher.py                  list / set / delete the bot's pusher (stdlib only)
   smoke_test.py              relay and runpod smoke tests (stdlib only)
 .env.example                 template for the git-ignored .env.local
-.github/workflows/ci.yml     tests, then build linux/amd64 → ghcr.io/<owner>/fuchikoma-worker
+.github/workflows/ci.yml           chat-worker tests, E2EE tests, linux/amd64 image build
+.github/workflows/image-worker.yml image-worker tests + CUDA image build (path-gated)
 ```
 
 Volume (`/runpod-volume`):
@@ -131,22 +139,24 @@ export them per shell rather than writing them to `.env.local`.
 ## Deploy runbook
 
 Steps marked 💲 cost money. Everything else is free. Never set Active
-Workers above 0.
+Workers above 0. *(Prefer automating this with a coding agent? See
+[docs/agent-bootstrap.md](docs/agent-bootstrap.md).)*
 
 1. **Image (free).** Push to `main`. CI runs the tests and then publishes
-   `ghcr.io/<owner>/fuchikoma-worker:latest` and `:sha-<short>`. The package
-   is private like the repo. Give Runpod a classic GitHub token with only
+   `ghcr.io/<owner>/fuchikoma-worker:latest` and `:sha-<short>`. If the
+   package is private, give Runpod a classic GitHub token with only
    `read:packages` (Settings → Container Registry Auth) and select it on the
-   endpoint template.
+   endpoint template; public packages need no registry auth.
 2. **OpenRouter (free to set up).** Create a key for this bot with a daily
    or total credit limit, then pick `PI_MODEL`.
 3. **Runpod secrets (free).** Create `openrouter_api_key`,
    `matrix_bot_password`, `push_secret`, and optionally `matrix_access_token`.
    Generate the push secret with `openssl rand -hex 32`.
-4. 💲 **Network volume.** Create a 10 GB volume in **US-CA-2**. It is
-   billed monthly while it exists. US-CA-2 listed only high-performance
-   volumes (~$0.14/GB/mo), so expect about **$1.40/mo**. Check the price
-   shown before you create it.
+4. 💲 **Network volume.** Create a 10 GB volume (or 50+ GB if sharing one
+   volume with `image-worker/`) in a datacenter with available CPU workers
+   (and GPU stock if you plan to use `image-worker/`). Standard volumes cost
+   ~$0.07/GB/mo (~$0.70/mo for 10 GB); high-performance datacenters cost
+   ~$0.14/GB/mo. Check the price shown before you create it.
 5. **Endpoint (free while idle).** Create a queue-based endpoint:
    - CPU worker cpu3g (2 vCPU / 8 GB, $0.10/hr) or cpu3c (2 vCPU / 4 GB, $0.072/hr)
    - Active workers 0, max workers 1
@@ -244,13 +254,15 @@ Details: [docs/image-api.md](docs/image-api.md).
 3. **Chat endpoint env (free).** Set `IMAGE_ENDPOINT_ID=<image endpoint id>`,
    `IMAGE_RUNPOD_KEY={{ RUNPOD_SECRET_image_runpod_key }}`, and optionally the
    caps and `IMAGE_GPU_PRICE_PER_HOUR`. Then deploy the new chat image.
-4. 💲 **Check.** Send `!status`; it should show `images: on, today 0/40
-   workflows`. Then ask Pi for an image. The first one includes a GPU cold
-   start of a few minutes.
+4. 💲 **Check.** Send `!status`; it should show
+   `images: on (via GPU worker), today 0/40 workflows` (or `(shared volume)`
+   when `IMAGE_OUTPUTS_DIR` is set). Then ask Pi for an image. The first one
+   includes a GPU cold start of a few minutes.
 
 Pi can also page through images already on the image volume ("show me 5
 images matching `*_v2.png`", then "next, 5 seconds apart"). It posts them one
-by one, without starting ComfyUI.
+by one, without starting ComfyUI (and with zero GPU calls when
+`IMAGE_OUTPUTS_DIR` is configured on a shared volume).
 
 To turn images off again, unset `IMAGE_ENDPOINT_ID`.
 
@@ -258,6 +270,7 @@ To turn images off again, unset `IMAGE_ENDPOINT_ID`.
 
 ```sh
 cd worker && pip install -r requirements-dev.txt && python -m pytest -q
+cd image-worker && pip install -r requirements.txt pytest && PYTHONPATH=. python -m pytest -q
 cd relay && node --test test/*.test.js
 docker build --platform linux/amd64 -t fuchikoma-worker:dev worker/
 ```

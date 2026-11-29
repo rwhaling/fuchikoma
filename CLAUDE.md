@@ -3,7 +3,8 @@
 Instructions for coding agents that maintain this repo. Claude Code reads
 this file automatically; point other agents at it. Read this first, then
 `README.md` (runbook), `docs/architecture.md` (components, trust
-boundaries, who holds which secret) and `docs/plan.md` (full design,
+boundaries, who holds which secret), `docs/agent-bootstrap.md` (agent-driven
+bootstrap and Task Capsules) and `docs/plan.md` (original design,
 encryption phase, future work).
 
 This is **not** the bot's own prompt. The deployed Pi agent's instructions
@@ -164,9 +165,10 @@ FUCHIKOMA_TEST_HOMESERVER=http://127.0.0.1:8008 FUCHIKOMA_TEST_REGISTRATION_SECR
 - **Costs money; ask first:** `smoke_test.py relay` with the real secret
   (wakes Runpod), `smoke_test.py runpod`, and any message to the live room
   that reaches Pi.
-- CI runs on every push to `main`. The image is private (GHCR, same
-  visibility as the repo). Runpod pulls it with a read-only classic token
-  (`read:packages`).
+- CI runs on every push to `main` and publishes to GHCR (same visibility as
+  the repo/package). If the package is private, Runpod pulls it with a
+  read-only classic token (`read:packages`); public packages need no registry
+  auth.
 
 ## Pi 1.4.0 facts this code depends on
 
