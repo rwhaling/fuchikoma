@@ -2,8 +2,9 @@
 
 Instructions for coding agents that maintain this repo. Claude Code reads
 this file automatically; point other agents at it. Read this first, then
-`README.md` (runbook) and `docs/plan.md` (full design, encryption phase,
-future work).
+`README.md` (runbook), `docs/architecture.md` (components, trust
+boundaries, who holds which secret) and `docs/plan.md` (full design,
+encryption phase, future work).
 
 This is **not** the bot's own prompt. The deployed Pi agent's instructions
 live in `worker/templates/AGENTS.md` and are baked into the image. The
@@ -36,6 +37,11 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
   7. Re-sync up to 3 times.
 - State lives on the network volume at `/runpod-volume` (layout in
   `worker/core/state.py` and the README).
+- `image-worker/` is a separate GPU worker: headless ComfyUI on its own Runpod
+  endpoint and its own volume (models, outputs). It came from the former
+  `fuchikoma-image` repo, and its image is still
+  `ghcr.io/<owner>/fuchikoma-image`. It doesn't import from `worker/`. It
+  isn't wired into the chat yet (see the roadmap).
 
 ## Ground rules (owner's standing preferences)
 
@@ -58,6 +64,9 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
    includes:
    - creating volumes or endpoints
    - running a Runpod job (including `smoke_test.py runpod`)
+   - **any image-worker job.** It runs on a GPU worker, the most expensive
+     thing here. That includes `list_models`, which still cold-starts a GPU
+     worker. Give the GPU type and an estimated runtime.
    - changing the worker type
    - anything that calls OpenRouter
 
@@ -70,7 +79,13 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
      from scratch in `pi_runner.build_env`.
    - Keep that allow-list short. Adding a variable to it is a security
      review, not a refactor.
-6. **Normal commits only.** Don't force-push or rewrite history without the
+   - That includes any key for the image endpoint. When the chat calls
+     image-worker, the root handler makes the call and enforces limits; Pi
+     only asks for images.
+6. **image-worker download tokens come only from `TOKEN_HOSTS`** in
+   `image-worker/handler.py`: a fixed env-var name mapped to the hosts it
+   may be sent to. Never let a job input pick an arbitrary variable or host.
+7. **Normal commits only.** Don't force-push or rewrite history without the
    owner's explicit OK.
 
 ## Code map
@@ -91,6 +106,10 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
 | `worker/templates/AGENTS.md` | The deployed Pi agent's instructions (copied into its agent dir every run) |
 | `worker/Dockerfile` | `node:22-trixie-slim` (Python 3.13; mindroom-nio needs ≥ 3.12) + python3 venv + `pi@1.4.0` + user `pi` (uid 1001) |
 | `relay/src/index.js` | Push gateway + keepalive cron |
+| `image-worker/handler.py` | GPU worker entry point: `list_models`, `inspect`, `run_batch` (time budget, partial results), `fetch_image`, `download_model` (token/host allow-list) |
+| `image-worker/comfy_client.py` | ComfyUI HTTP client (`/prompt`, `/history`, `/view`, `/interrupt`), contact sheets, `safe_subpath` |
+| `image-worker/Dockerfile` | `runpod/comfyui:1.3.3-comfyuiv0.30.0-cuda13.0` + an isolated handler venv; detects ComfyUI's path at build time |
+| `.github/workflows/image-worker.yml` | image-worker tests + image, only when `image-worker/**` changes (the main `ci.yml` skips those changes) |
 | `scripts/pusher.py`, `scripts/smoke_test.py`, `scripts/envfile.py` | Stdlib-only ops scripts; read `.env.local`; send an explicit User-Agent |
 | `.github/workflows/ci.yml` | Tests, Synapse-backed E2EE tests, then a linux/amd64 image → `ghcr.io/<owner>/fuchikoma-worker:{latest,sha-…}` (PRs build without pushing) |
 
@@ -106,6 +125,7 @@ table.
 ```sh
 cd worker && pip install -r requirements-dev.txt && python -m pytest -q   # in-memory homeserver + fake pi binary
 cd relay && node --test test/*.test.js
+cd image-worker && PYTHONPATH=. python -m pytest -q   # mock ComfyUI server, fake clock; no GPU
 python3 scripts/smoke_test.py relay --bad-secret    # free: expects health 200, notify 401
 # E2EE integration (free, local Synapse; see worker/tests/synapse/start_synapse.sh)
 FUCHIKOMA_TEST_HOMESERVER=http://127.0.0.1:8008 FUCHIKOMA_TEST_REGISTRATION_SECRET=local-test-only \
@@ -202,7 +222,16 @@ if you bump `PI_VERSION`.
    stale bot devices.
 
    Encryption can be turned on for a room later but never turned off.
-2. Later (Part C):
+2. **Image support** (`image-worker/`, merged in from `fuchikoma-image`):
+   - Write the request/response format down in a doc, with example payloads
+     tested on both sides.
+   - Build a root-side go-between in the chat worker. Pi runs a small CLI
+     that talks to a local socket the handler serves; the handler holds the
+     image endpoint key and enforces allowed actions, a per-turn/day image
+     cap and a cost estimate.
+   - Post images to the room. That needs media upload in both Matrix
+     adapters, with encrypted attachments in E2EE mode.
+3. Later (Part C):
    - `!resume`, `!model`, `!fork`
    - multi-user rooms
    - Discord
