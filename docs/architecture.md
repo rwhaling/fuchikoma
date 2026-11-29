@@ -86,6 +86,11 @@ Details and payloads: [image-api.md](image-api.md).
   uploads the previews to the room as `m.image`: encrypted attachments in an
   encrypted room.
 
+Browsing works the same way with `fuchikoma-image ls` and `fetch-batch`,
+which read saved outputs without starting ComfyUI. The handler posts each
+image separately, optionally a few seconds apart; the GPU worker is already
+idle while they arrive.
+
 Data moves between the workers only as job input and output. The two volumes
 are separate and may be in different datacenters.
 

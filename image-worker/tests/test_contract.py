@@ -106,3 +106,39 @@ def test_partial_batch_matches_contract(tmp_path, comfy, monkeypatch):
 def test_errors_match_contract():
     out = handler.handler({"id": "e", "input": {"action": "run_batch", "jobs": []}})
     assert_same_shape(load("error.response.json"), out)
+
+
+# --- browsing saved outputs (never starts ComfyUI) --------------------------------
+
+
+class NoComfy(ComfyClient):
+    """Fails the test if anything tries to reach or start ComfyUI."""
+
+    def __init__(self):
+        super().__init__("http://127.0.0.1:9")
+
+    def ready(self):
+        raise AssertionError("browsing must not touch ComfyUI")
+
+
+def make_outputs(root: Path) -> None:
+    from PIL import Image
+
+    for rel in ("run-a/img_01_v2.png", "run-a/img_02_v2.png", "run-a/img_03.png", "run-b/x_v2.png", "run-b/y.png"):
+        p = root / "outputs" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 48), (90, 120, 150)).save(p)
+
+
+def test_list_outputs_matches_contract(tmp_path):
+    make_outputs(tmp_path)
+    for name in ("runs", "files"):
+        out = dispatch(load(f"list_outputs.{name}.request.json"), client=NoComfy(), volume_root=tmp_path)
+        assert_same_shape(load(f"list_outputs.{name}.response.json"), out)
+
+
+def test_fetch_batch_matches_contract(tmp_path):
+    make_outputs(tmp_path)
+    out = dispatch(load("fetch_batch.request.json"), client=NoComfy(), volume_root=tmp_path)
+    assert_same_shape(load("fetch_batch.response.json"), out)
+    assert out["errors"] == [{"file": "run-a/missing.png", "error": "not found"}]

@@ -11,10 +11,16 @@ Supported actions (input["action"], default "run_batch"):
   - "run_batch":   run a list of ComfyUI API workflows, save PNGs, return contact sheet / previews
   - "fetch_image": return one saved image from <VOLUME_ROOT>/outputs/<path> (as JPEG preview or PNG)
   - "download_model": download a model/LoRA URL into <VOLUME_ROOT>/models/<folder>/<filename>
+  - "list_outputs":  list saved runs, or saved images filtered by prefix/glob, a page at a time
+  - "fetch_batch":   JPEG previews of up to MAX_FETCH_BATCH saved images in one call
+
+list_outputs, fetch_image and fetch_batch only read the volume: they never
+start ComfyUI, so a warm or cold worker answers them in seconds.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -51,6 +57,13 @@ COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 EXTRA_PATHS_CFG = Path(os.environ.get("EXTRA_MODEL_PATHS_CONFIG", "/app/extra_model_paths.yaml"))
 MIN_FREE_GB = float(os.environ.get("MIN_FREE_GB", "2.0"))
 MAX_PREVIEW_IMAGES = 4
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+SKIP_NAMES = ("contact_sheet.jpg",)  # grids of other images, not outputs to browse
+MAX_LIST_LIMIT = 200
+MAX_FETCH_BATCH = int(os.environ.get("MAX_FETCH_BATCH", "10"))
+# Stop adding images once the base64 in the response would pass this: Runpod
+# limits the size of a job's result.
+MAX_BATCH_PAYLOAD = int(os.environ.get("MAX_BATCH_PAYLOAD_BYTES", str(7 * 1024 * 1024)))
 # Wall-clock budget for one job, counted from when the job starts (so ComfyUI's
 # startup counts). Keep it under the endpoint's execution timeout (600 s
 # recommended) with room to save and return results.
@@ -284,6 +297,108 @@ def handle_fetch_image(inp: dict[str, Any], outputs_root: Path) -> dict[str, Any
     }
 
 
+def _int_in(inp: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+    value = inp.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} must be an integer")
+    return max(lo, min(hi, value))
+
+
+def _check_rel(value: str, what: str) -> str:
+    """A relative path or prefix under outputs/: no '..', no absolute path."""
+    if value.startswith("/") or "\\" in value or ".." in value.split("/"):
+        raise ValueError(f"invalid {what}: {value!r}")
+    return value
+
+
+def _is_output_image(p: Path) -> bool:
+    return p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith(".") and p.name not in SKIP_NAMES
+
+
+def handle_list_outputs(inp: dict[str, Any], outputs_root: Path) -> dict[str, Any]:
+    """Runs (newest first) when neither prefix nor glob is given; otherwise the
+    matching image files, sorted by path so offset/limit pages are stable."""
+    prefix = _check_rel(str(inp.get("prefix") or ""), "prefix")
+    pattern = str(inp.get("glob") or "")
+    if "/" in pattern:
+        raise ValueError("glob matches file names only; put directories in prefix")
+    offset = _int_in(inp, "offset", 0, 0, 10**9)
+    limit = _int_in(inp, "limit", 50, 1, MAX_LIST_LIMIT)
+    run_dirs = sorted(d for d in outputs_root.iterdir() if d.is_dir() and not d.name.startswith(".")) if outputs_root.is_dir() else []
+
+    if not prefix and not pattern:
+        runs = []
+        for d in run_dirs:
+            runs.append({
+                "name": d.name,
+                "count": sum(1 for p in d.iterdir() if _is_output_image(p)),
+                "mtime": int(d.stat().st_mtime),
+            })
+        runs.sort(key=lambda r: (-r["mtime"], r["name"]))
+        return {"status": "ok", "mode": "runs", "total": len(runs), "offset": offset, "limit": limit,
+                "runs": runs[offset : offset + limit]}
+
+    # A prefix like "run-a/img_" names one run; "run-" can match several.
+    run_part = prefix.split("/", 1)[0]
+    if "/" in prefix:
+        run_dirs = [d for d in run_dirs if d.name == run_part]
+    else:
+        run_dirs = [d for d in run_dirs if d.name.startswith(run_part)]
+    files = []
+    for d in run_dirs:
+        for p in d.iterdir():
+            rel = f"{d.name}/{p.name}"
+            if not _is_output_image(p) or not rel.startswith(prefix):
+                continue
+            if pattern and not fnmatch.fnmatchcase(p.name, pattern):
+                continue
+            st = p.stat()
+            files.append({"path": rel, "bytes": st.st_size, "mtime": int(st.st_mtime)})
+    files.sort(key=lambda f: f["path"])
+    return {"status": "ok", "mode": "files", "total": len(files), "offset": offset, "limit": limit,
+            "files": files[offset : offset + limit]}
+
+
+def handle_fetch_batch(inp: dict[str, Any], outputs_root: Path) -> dict[str, Any]:
+    """JPEG previews of several saved images in one call. A missing file goes
+    into `errors`; once the response would pass MAX_BATCH_PAYLOAD, the rest
+    go into `skipped`. Either sets `partial`."""
+    files = inp.get("files")
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files):
+        raise ValueError("fetch_batch needs a non-empty 'files' list of paths")
+    if len(files) > MAX_FETCH_BATCH:
+        raise ValueError(f"fetch_batch takes at most {MAX_FETCH_BATCH} files")
+    max_side = _int_in(inp, "max_side", 1280, 256, 2048)
+    paths = [safe_subpath(outputs_root, _check_rel(f, "file")) for f in files]
+
+    images: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    skipped: list[str] = []
+    payload = 0
+    for i, (rel, path) in enumerate(zip(files, paths)):
+        if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
+            errors.append({"file": rel, "error": "not found"})
+            continue
+        try:
+            data = b64_bytes(encode_preview_jpeg(path, max_side=max_side, jpeg_quality=85))
+        except Exception as e:  # an unreadable image shouldn't sink the page
+            errors.append({"file": rel, "error": f"{type(e).__name__}: {e}"[:200]})
+            continue
+        if images and payload + len(data) > MAX_BATCH_PAYLOAD:
+            skipped = files[i:]
+            break
+        payload += len(data)
+        images.append({"file": rel, "mime": "image/jpeg", "data_b64": data})
+    return {
+        "status": "ok",
+        "count": len(images),
+        "partial": bool(errors or skipped),
+        "images": images,
+        "errors": errors,
+        "skipped": skipped,
+    }
+
+
 def handle_download_model(inp: dict[str, Any], models_root: Path, volume_root: Path) -> dict[str, Any]:
     folder = str(inp.get("folder") or "")
     if folder not in MODEL_FOLDERS:
@@ -442,6 +557,10 @@ def dispatch(
         return handle_run_batch(inp, comfy, outputs_root, volume_root, deadline=deadline, clock=clock)
     if action == "fetch_image":
         return handle_fetch_image(inp, outputs_root)
+    if action == "list_outputs":
+        return handle_list_outputs(inp, outputs_root)
+    if action == "fetch_batch":
+        return handle_fetch_batch(inp, outputs_root)
     if action == "download_model":
         return handle_download_model(inp, models_root, volume_root)
     raise ValueError(f"unknown action: {action!r}")

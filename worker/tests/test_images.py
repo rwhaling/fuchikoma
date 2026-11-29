@@ -63,7 +63,10 @@ class FakeEndpoint:
     def run(self, job_input, cancel=None):
         self.inputs.append(job_input)
         action = job_input["action"]
-        out = self.outputs.get(action) or contract(f"{action}.response.json")
+        name = action
+        if action == "list_outputs":  # two examples: runs, or files when filtered
+            name = "list_outputs.files" if job_input.get("prefix") or job_input.get("glob") else "list_outputs.runs"
+        out = self.outputs.get(action) or contract(f"{name}.response.json")
         if isinstance(out, Exception):
             raise out
         return JobResult("job-1", out, self.exec_ms, self.delay_ms)

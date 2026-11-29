@@ -92,8 +92,8 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
      path (`pi_runner.TURN_ENV_ALLOWED`). Anything added there must never
      carry a secret.
    - The socket accepts only the `pi` user (`SO_PEERCRED`) and only
-     `status`/`models`/`run`/`fetch`. Never expose `download_model` or raw
-     full-size images through it.
+     `status`/`models`/`run`/`fetch`/`list`/`fetch_batch`. Never expose
+     `download_model` or raw full-size images through it.
 6. **image-worker download tokens come only from `TOKEN_HOSTS`** in
    `image-worker/handler.py`: a fixed env-var name mapped to the hosts it
    may be sent to. Never let a job input pick an arbitrary variable or host.
@@ -116,12 +116,12 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
 | `worker/core/recovery_key.py` | `MATRIX_BOT_RECOVERY_KEY` = the bot's cross-signing seeds + checksum, base32 (fuchikoma's own format) |
 | `worker/tools/e2ee_bootstrap.py` | Run by the owner, once: create/check the bot's cross-signing identity; writes the recovery key to a 0600 file; prints no secrets |
 | `worker/core/images.py` | Images for Pi: `ImageSettings` (env), `RunpodEndpoint` (`/run`, poll `/status`, `/cancel` on timeout), `UsageLedger` (per-day count in `matrix/image_usage.json`), `ImageBroker` (allowed actions, caps, previews to post, cost line), `ImageSocket` (per-turn Unix socket, pi-only) |
-| `worker/tools/fuchikoma_image.py` | Pi's `fuchikoma-image` command (stdlib only): `status`, `models`, `run`, `fetch`; saves to `./images/<run_id>/` |
+| `worker/tools/fuchikoma_image.py` | Pi's `fuchikoma-image` command (stdlib only): `status`, `models`, `run`, `fetch`, `ls`, `fetch-batch`; saves to `./images/<run_id>/` or `./images/browse/<run>/` |
 | `contracts/image-worker/` | Example request/response payloads for the image endpoint; tested by both workers (`docs/image-api.md`) |
 | `worker/templates/AGENTS.md` | The deployed Pi agent's instructions (copied into its agent dir every run) |
 | `worker/Dockerfile` | `node:22-trixie-slim` (Python 3.13; mindroom-nio needs ≥ 3.12) + python3 venv + `pi@1.4.0` + user `pi` (uid 1001) |
 | `relay/src/index.js` | Push gateway + keepalive cron |
-| `image-worker/handler.py` | GPU worker entry point: `list_models`, `inspect`, `run_batch` (time budget, partial results), `fetch_image`, `download_model` (token/host allow-list) |
+| `image-worker/handler.py` | GPU worker entry point: `list_models`, `inspect`, `run_batch` (time budget, partial results), `fetch_image`, `list_outputs` and `fetch_batch` (read-only browsing, never start ComfyUI; 7 MiB payload cutoff), `download_model` (token/host allow-list) |
 | `image-worker/comfy_client.py` | ComfyUI HTTP client (`/prompt`, `/history`, `/view`, `/interrupt`), contact sheets, `safe_subpath` |
 | `image-worker/Dockerfile` | `runpod/comfyui:1.3.3-comfyuiv0.30.0-cuda13.0` + an isolated handler venv; detects ComfyUI's path at build time |
 | `.github/workflows/image-worker.yml` | image-worker tests + image, only when `image-worker/**` or `contracts/**` changes (the main `ci.yml` skips image-worker-only changes) |
@@ -246,6 +246,10 @@ if you bump `PI_VERSION`.
    posting, encrypted in E2EE mode (tested against Synapse). Still to do:
    - a live test against the real image endpoint;
    - thumbnails on `m.image`;
+   - capturing all of Pi's assistant text in a turn, not just the final
+     message: `pi --print` drops text written before a tool call. For now
+     `AGENTS.md` tells Pi to put everything in its final message. Check how Pi
+     1.4.0 can emit the full turn before changing `pi_runner.py`;
    - images sent *to* Pi (img2img), which needs an upload action and ComfyUI's
      input directory;
    - other backends (CPU ComfyUI with API nodes, direct image APIs) behind the
