@@ -440,3 +440,53 @@ def test_bot_posts_an_encrypted_image_the_owner_can_decrypt(world, tmp_path):
     plain = decrypt_attachment(r.content, img.key["k"], img.hashes["sha256"], img.iv)
     assert plain == expected
     assert world.raw_message_types() == {"m.room.encrypted"}
+
+
+def test_paced_page_of_encrypted_images_decrypts_in_order(world, tmp_path):
+    import base64
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from nio import RoomEncryptedImage
+    from nio.crypto.attachments import decrypt_attachment
+
+    from core.images import SOCKET_ENV, ImageSettings
+    from test_images import FakeEndpoint, contract
+
+    world.run()
+    world.owner.send(world.room_id, "show me two, 2 seconds apart")
+    bot = world.bot(IMAGE_RUNPOD_KEY="rpa_test_key_0123456789")
+    bot.s.images = ImageSettings(endpoint_id="img", api_key="rpa_test_key_0123456789")
+    bot.image_endpoint_factory = lambda s: FakeEndpoint()
+    slept = []
+    bot.sleep = slept.append
+    work = tmp_path / "pi-work"
+    work.mkdir()
+    cli = Path(__file__).resolve().parents[1] / "tools" / "fuchikoma_image.py"
+
+    def turn(vol, prompt):
+        r = subprocess.run(
+            [sys.executable, str(cli), "fetch-batch", "--delay", "2", "run-a/img_01_v2.png", "run-a/img_02_v2.png"],
+            cwd=work, env={"PATH": "/usr/bin:/bin", SOCKET_ENV: bot.turn_env[SOCKET_ENV]},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        return PiResult(True, "Showing 1–2 of 3 — reply 'next' for more", 0, "", False, 0.1)
+
+    bot.pi_turn = turn
+    assert bot.run()["images_posted"] == 2 and slept == [2.0]
+
+    images = [e for e in world.owner.sync() if isinstance(e, RoomEncryptedImage) and e.sender == world.bot_id]
+    assert [e.body for e in images] == ["img_01_v2.jpg", "img_02_v2.jpg"]
+    expected = [base64.b64decode(i["data_b64"]) for i in contract("fetch_batch.response.json")["images"]]
+    for event, want in zip(images, expected):
+        server, media_id = event.url[len("mxc://"):].split("/", 1)
+        r = requests.get(
+            f"{HS}/_matrix/client/v1/media/download/{server}/{media_id}",
+            headers={"Authorization": f"Bearer {world.owner.token}"},
+            proxies=NO_PROXY,
+            timeout=10,
+        )
+        r.raise_for_status()
+        assert decrypt_attachment(r.content, event.key["k"], event.hashes["sha256"], event.iv) == want

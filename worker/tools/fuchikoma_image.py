@@ -5,9 +5,14 @@
     fuchikoma-image models                      models on the image volume (starts a GPU worker)
     fuchikoma-image run FLOW.json [FLOW.json…]  run ComfyUI API-format workflows
     fuchikoma-image fetch RUN_ID/NAME.png       a bigger preview of one saved image
+    fuchikoma-image ls [--prefix P] [--glob G] [--offset N] [--limit N]
+                                                saved runs, or saved images matching P/G
+    fuchikoma-image fetch-batch [--delay S] FILE [FILE…]
+                                                post up to 10 saved images, S seconds apart
 
 Images are saved under ./images/<run_id>/ and, unless --no-post is given,
-posted to the chat after your reply. A FLOW.json file holds either one
+posted to the chat after your reply, each as its own image. ls, fetch and
+fetch-batch read saved outputs only: they never start ComfyUI. A FLOW.json file holds either one
 workflow in ComfyUI's API format or {"jobs": [{"id": ..., "workflow": {...}}]}.
 
 This talks to a socket the worker opens for the current turn only
@@ -50,7 +55,7 @@ def call(request: dict) -> dict:
 
 
 def save_images(reply: dict, folder: str) -> list[str]:
-    out_dir = Path("images") / _safe(folder)
+    out_dir = Path("images").joinpath(*(_safe(part) for part in folder.split("/")))
     out_dir.mkdir(parents=True, exist_ok=True)
     saved = []
     for img in reply.get("images", []):
@@ -90,12 +95,42 @@ def main(argv: list[str] | None = None) -> int:
     fetch.add_argument("file", help="<run_id>/<name>.png, as listed in a run's results")
     fetch.add_argument("--max-side", type=int, default=1600)
     fetch.add_argument("--no-post", action="store_true")
+    ls = sub.add_parser("ls", help="list saved runs, or saved images under --prefix / matching --glob")
+    ls.add_argument("--prefix", default="", help="a run (run-a), several runs (run-), or a path start (run-a/img_)")
+    ls.add_argument("--glob", default="", help="file-name pattern, e.g. '*_v2.png'")
+    ls.add_argument("--offset", type=int, default=0)
+    ls.add_argument("--limit", type=int, default=50)
+    batch = sub.add_parser("fetch-batch", help="post up to 10 saved images, optionally paced")
+    batch.add_argument("files", nargs="+", help="<run_id>/<name>.png paths, as `ls` lists them")
+    batch.add_argument("--max-side", type=int, default=1280)
+    batch.add_argument("--delay", type=float, default=0.0, help="seconds between posted images (0-15)")
+    batch.add_argument("--no-post", action="store_true")
     args = ap.parse_args(argv)
 
     if args.cmd in ("status", "models"):
         reply = call({"action": args.cmd})
         reply.pop("ok", None)
         print(json.dumps(reply, indent=2))
+        return 0
+
+    if args.cmd == "ls":
+        reply = call({"action": "list", "prefix": args.prefix, "glob": args.glob, "offset": args.offset, "limit": args.limit})
+        reply.pop("ok", None)
+        print(json.dumps(reply, indent=2))
+        return 0
+
+    if args.cmd == "fetch-batch":
+        reply = call({"action": "fetch_batch", "files": args.files, "max_side": args.max_side,
+                      "delay": args.delay, "post": not args.no_post})
+        saved = []
+        for img in reply.get("images", []):  # keep each run's images apart: names repeat across runs
+            run = img.get("file", "").split("/")[0] or "browse"
+            saved += save_images({"images": [img]}, f"browse/{_safe(run)}")
+        summary = {k: reply.get(k) for k in ("count", "partial", "errors", "skipped")}
+        summary["saved"] = saved
+        summary["posted_to_chat_after_reply"] = reply.get("posted", False)
+        summary["seconds_between_images"] = reply.get("delay", 0)
+        print(json.dumps(summary, indent=2))
         return 0
 
     if args.cmd == "run":

@@ -7,10 +7,14 @@
 The socket only exists while a Pi turn runs, and only the `pi` user can
 connect to it (checked with SO_PEERCRED). The broker decides what Pi may do:
 
-  * actions: status, models (list_models), run (run_batch), fetch (fetch_image).
-    Never download_model, raw full-size images, or anything else.
+  * actions: status, models (list_models), run (run_batch), fetch (fetch_image),
+    list (list_outputs) and fetch_batch. Never download_model, raw full-size
+    images, or anything else.
   * caps (endpoint env): workflows per request, per turn and per day, and GPU
     calls per turn. The per-day count lives in matrix/image_usage.json.
+  * browsing (fetch, fetch_batch) doesn't count toward the daily workflow cap;
+    it has its own per-turn image cap, and paced posting has a total delay
+    budget so a turn can't stall the job.
   * a GPU-time estimate per turn, posted with the reply and shown in !status.
 
 The request/response format on both sides is in docs/image-api.md, with
@@ -43,6 +47,9 @@ USER_AGENT = "fuchikoma-worker/1.0"
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_FETCH_SIDE = 2048
+MAX_FETCH_BATCH = 10  # matches the image worker's MAX_FETCH_BATCH
+MAX_POST_DELAY = 15.0
+MAX_LIST_LIMIT = 200
 
 
 class ImageError(Exception):
@@ -72,6 +79,8 @@ class ImageSettings:
     job_timeout: float = 900.0
     poll_interval: float = 3.0
     max_workflow_bytes: int = 512 * 1024
+    max_browse_images_per_turn: int = 10
+    max_drip_seconds: int = 120
 
     @classmethod
     def from_env(cls, env: dict[str, str]) -> "ImageSettings | None":
@@ -91,6 +100,8 @@ class ImageSettings:
             gpu_price_per_hour=float(price) if price else None,
             idle_seconds=_int(env, "IMAGE_IDLE_SECONDS", 30),
             job_timeout=float(_int(env, "IMAGE_JOB_TIMEOUT_SECONDS", 900)),
+            max_browse_images_per_turn=_int(env, "IMAGE_MAX_BROWSE_IMAGES_PER_TURN", 10),
+            max_drip_seconds=_int(env, "IMAGE_MAX_DRIP_SECONDS", 120),
         )
 
     def cost(self, seconds: float) -> str:
@@ -235,13 +246,14 @@ class PendingImage:
     name: str
     mime: str
     data: bytes = field(repr=False)
+    delay_before: float = 0.0  # seconds to wait after the previous image is posted
 
 
 class ImageBroker:
     """Handles one Pi turn's image requests. Not thread-safe; the socket
     server handles one connection at a time."""
 
-    ACTIONS = ("status", "models", "run", "fetch")
+    ACTIONS = ("status", "models", "run", "fetch", "list", "fetch_batch")
 
     def __init__(self, settings: ImageSettings, endpoint: RunpodEndpoint, ledger: UsageLedger, run_prefix: str):
         self.s = settings
@@ -251,6 +263,8 @@ class ImageBroker:
         self.calls = 0
         self.turn_jobs = 0
         self.turn_seconds = 0.0
+        self.browse_images = 0
+        self.drip_seconds = 0.0
         self.to_post: list[PendingImage] = []
         # Set by ImageSocket when the turn ends: stops any running poll and
         # refuses further requests.
@@ -276,9 +290,19 @@ class ImageBroker:
                 "jobs_per_turn": self.s.max_jobs_per_turn,
                 "jobs_per_day": self.s.max_jobs_per_day,
                 "gpu_calls_per_turn": self.s.max_calls_per_turn,
+                "browse_images_per_turn": self.s.max_browse_images_per_turn,
+                "fetch_batch_files": MAX_FETCH_BATCH,
+                "post_delay_seconds": MAX_POST_DELAY,
+                "drip_seconds_per_turn": self.s.max_drip_seconds,
             },
             "today": {"jobs": today["jobs"], "gpu_seconds": today["gpu_seconds"]},
-            "turn": {"jobs": self.turn_jobs, "gpu_calls": self.calls, "gpu_seconds": round(self.turn_seconds, 1)},
+            "turn": {
+                "jobs": self.turn_jobs,
+                "gpu_calls": self.calls,
+                "gpu_seconds": round(self.turn_seconds, 1),
+                "browse_images": self.browse_images,
+                "drip_seconds": self.drip_seconds,
+            },
         }
 
     def _gpu(self, job_input: dict, jobs: int = 0) -> dict:
@@ -346,26 +370,115 @@ class ImageBroker:
             "jobs_left_today": max(0, self.s.max_jobs_per_day - today["jobs"]),
         }
 
+    def _browse_room(self, n: int) -> None:
+        left = self.s.max_browse_images_per_turn - self.browse_images
+        if n > left:
+            raise ImageError(f"this turn can fetch {left} more image{'s' if left != 1 else ''} (asked for {n})")
+
     def _fetch(self, req: dict) -> dict:
         file = req.get("file")
-        if not isinstance(file, str) or not file or file.startswith("/") or ".." in file.split("/"):
+        if not _valid_rel(file):
             raise ImageError("fetch needs 'file': a path like <run_id>/<name>.png from a run's results")
         max_side = req.get("max_side", 1600)
-        if not isinstance(max_side, int) or not 64 <= max_side <= MAX_FETCH_SIDE:
+        if not isinstance(max_side, int) or isinstance(max_side, bool) or not 64 <= max_side <= MAX_FETCH_SIDE:
             raise ImageError(f"max_side must be an integer from 64 to {MAX_FETCH_SIDE}")
+        self._browse_room(1)
         # Always a JPEG preview: full-size PNGs stay on the image volume.
         out = self._gpu({"action": "fetch_image", "file": file, "max_side": max_side})
         image = PendingImage(Path(file).stem + ".jpg", out.get("mime", "image/jpeg"), _b64(out.get("data_b64")))
+        self.browse_images += 1
         if req.get("post", True):
             self.to_post.append(image)
         return {"file": file, "images": [_wire(image)], "posted": bool(req.get("post", True))}
+
+    def _list(self, req: dict) -> dict:
+        prefix = req.get("prefix", "") or ""
+        glob = req.get("glob", "") or ""
+        if not isinstance(prefix, str) or (prefix and not _valid_rel(prefix)):
+            raise ImageError("prefix must be a relative path under the outputs, like run-a or run-a/img_")
+        if not isinstance(glob, str) or "/" in glob:
+            raise ImageError("glob matches file names only, like *_v2.png (put directories in prefix)")
+        offset = req.get("offset", 0)
+        limit = req.get("limit", 50)
+        if not _plain_int(offset) or offset < 0:
+            raise ImageError("offset must be an integer >= 0")
+        if not _plain_int(limit) or not 1 <= limit <= MAX_LIST_LIMIT:
+            raise ImageError(f"limit must be an integer from 1 to {MAX_LIST_LIMIT}")
+        out = self._gpu({"action": "list_outputs", "prefix": prefix, "glob": glob, "offset": offset, "limit": limit})
+        reply = {k: out.get(k) for k in ("mode", "total", "offset", "limit")}
+        reply["runs" if out.get("mode") == "runs" else "files"] = out.get("runs" if out.get("mode") == "runs" else "files", [])
+        return reply
+
+    def _fetch_batch(self, req: dict) -> dict:
+        files = req.get("files")
+        if not isinstance(files, list) or not files or not all(_valid_rel(f) for f in files):
+            raise ImageError("fetch_batch needs 'files': a list of paths like <run_id>/<name>.png, as `list` shows them")
+        if len(files) > MAX_FETCH_BATCH:
+            raise ImageError(f"fetch_batch takes at most {MAX_FETCH_BATCH} files (got {len(files)})")
+        max_side = req.get("max_side", 1280)
+        if not _plain_int(max_side) or not 256 <= max_side <= MAX_FETCH_SIDE:
+            raise ImageError(f"max_side must be an integer from 256 to {MAX_FETCH_SIDE}")
+        delay = req.get("delay", 0)
+        if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not 0 <= delay <= MAX_POST_DELAY:
+            raise ImageError(f"delay must be from 0 to {MAX_POST_DELAY:.0f} seconds")
+        post = bool(req.get("post", True))
+        self._browse_room(len(files))
+        # The worst case: every file comes back and each waits `delay`.
+        gaps = len(files) if self.to_post else len(files) - 1
+        if post and self.drip_seconds + delay * gaps > self.s.max_drip_seconds:
+            raise ImageError(
+                f"posting {len(files)} images {delay:g} s apart would pass this turn's "
+                f"{self.s.max_drip_seconds} s posting budget ({self.drip_seconds:g} s used); use fewer images or a shorter delay"
+            )
+
+        out = self._gpu({"action": "fetch_batch", "files": files, "max_side": max_side})
+        sources = [str(i.get("file", "image")) for i in out.get("images") or []]
+        images = [
+            PendingImage(Path(src).stem + ".jpg", i.get("mime", "image/jpeg"), _b64(i.get("data_b64")))
+            for src, i in zip(sources, out.get("images") or [])
+        ]
+        self.browse_images += len(images)
+        if post:
+            for image in images:
+                image.delay_before = float(delay) if self.to_post else 0.0
+                self.drip_seconds += image.delay_before
+                self.to_post.append(image)
+        return {
+            "count": len(images),
+            "partial": bool(out.get("partial", False)),
+            "errors": out.get("errors", []),
+            "skipped": out.get("skipped", []),
+            "images": [{**_wire(i), "file": src} for i, src in zip(images, sources)],
+            "posted": post and bool(images),
+            "delay": delay if post else 0,
+        }
 
     def summary(self) -> str:
         """One line for the reply, or "" if no GPU call was made this turn."""
         if not self.calls:
             return ""
-        jobs = f"{self.turn_jobs} workflow{'s' if self.turn_jobs != 1 else ''}"
-        return f"🖼 {jobs}, image GPU ≈{self.turn_seconds:.0f} s{self.s.cost(self.turn_seconds)}"
+        bits = []
+        if self.turn_jobs:
+            bits.append(f"{self.turn_jobs} workflow{'s' if self.turn_jobs != 1 else ''}")
+        if self.browse_images:
+            bits.append(f"{self.browse_images} saved image{'s' if self.browse_images != 1 else ''}")
+        bits.append(f"image GPU ≈{self.turn_seconds:.0f} s{self.s.cost(self.turn_seconds)}")
+        return "🖼 " + ", ".join(bits)
+
+
+def _plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _valid_rel(value: Any) -> bool:
+    """A relative path under the image worker's outputs: no '..', no absolute path."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not value.startswith("/")
+        and "\\" not in value
+        and ".." not in value.split("/")
+    )
 
 
 def _b64(value: Any) -> bytes:

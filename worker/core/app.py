@@ -188,6 +188,7 @@ class Bot:
         e2ee_client_factory: Callable[..., object] | None = None,
         tmp_root: str | None = None,
         image_endpoint_factory: Callable[[ImageSettings], object] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self.s = settings
         self.env = env
@@ -211,6 +212,7 @@ class Bot:
         self.e2ee_client_factory = e2ee_client_factory
         self.tmp_root = tmp_root
         self.image_endpoint_factory = image_endpoint_factory
+        self.sleep = sleep  # paced image posting; injectable for tests
         self.image_ledger = UsageLedger(self.volume.matrix_dir / "image_usage.json", now)
 
     # --- auth ------------------------------------------------------------
@@ -457,10 +459,14 @@ class Bot:
         return ImageBroker(settings, factory(settings), self.image_ledger, prefix)
 
     def _post_images(self, event_id: str, broker: ImageBroker) -> None:
-        """Images go out after the text reply. A failed upload gets a short
-        notice instead of failing the job: a retried job would run Pi (and
-        the GPU) again."""
+        """Images go out after the text reply, each as its own m.image, waiting
+        `delay_before` between them when Pi asked for paced posting (the GPU
+        worker is already done by then; only this CPU job waits). A failed
+        upload gets a short notice instead of failing the job: a retried job
+        would run Pi (and the GPU) again."""
         for i, img in enumerate(broker.to_post):
+            if i and img.delay_before > 0:
+                self.sleep(img.delay_before)
             try:
                 self.call(self.transport.send_image, self.s.room_id, img.data, img.mime, img.name, f"{event_id}-img{i}")
                 self.stats["images_posted"] = self.stats.get("images_posted", 0) + 1
