@@ -429,7 +429,7 @@ def test_turn_without_image_calls_has_no_footer_and_status_shows_images(tmp_path
     bot, endpoint = image_bot(tmp_path, fake, lambda vol, p: PiResult(True, "hi", 0, "", False, 0.1))
     bot.run()
     assert fake.sent[0][1] == "hi" and endpoint.inputs == []
-    assert "• images: on, today 0/40 workflows" in fake.sent[1][1]
+    assert "• images: on (via GPU worker), today 0/40 workflows" in fake.sent[1][1]
 
 
 def test_images_off_means_no_socket(tmp_path):

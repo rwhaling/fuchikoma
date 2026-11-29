@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import base64
 import fnmatch
-import io
 import json
 import os
 import shutil
 import socket
 import socketserver
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,7 +41,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
-from PIL import Image
 
 from .state import atomic_write_text, read_text
 
@@ -51,8 +51,12 @@ TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_FETCH_SIDE = 2048
 MAX_FETCH_BATCH = 10  # matches the image worker's MAX_FETCH_BATCH
+# Mirrors image-worker/handler.py (IMAGE_EXTENSIONS, SKIP_NAMES). Keep in sync;
+# local browse contract tests in tests/test_local_browse.py guard against drift.
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 SKIP_NAMES = ("contact_sheet.jpg",)
+DECODE_TIMEOUT_SECONDS = 15.0
+ENCODE_HELPER = Path(__file__).resolve().parents[1] / "tools" / "encode_preview.py"
 MAX_POST_DELAY = 15.0
 MAX_LIST_LIMIT = 200
 
@@ -87,6 +91,7 @@ class ImageSettings:
     max_browse_images_per_turn: int = 10
     max_drip_seconds: int = 120
     outputs_dir: Path | None = None
+    decode_as: str | None = "pi"
 
     @classmethod
     def from_env(cls, env: dict[str, str]) -> "ImageSettings | None":
@@ -97,6 +102,13 @@ class ImageSettings:
             return None
         price = env.get("IMAGE_GPU_PRICE_PER_HOUR", "").strip()
         outputs_raw = env.get("IMAGE_OUTPUTS_DIR", "").strip()
+        outputs_dir: Path | None = None
+        if outputs_raw:
+            outputs_dir = Path(outputs_raw)
+            if not outputs_dir.is_absolute():
+                raise ValueError(f"IMAGE_OUTPUTS_DIR must be an absolute path (got {outputs_raw!r})")
+            if not outputs_dir.is_dir():
+                raise ValueError(f"IMAGE_OUTPUTS_DIR does not exist or is not a directory: {outputs_raw!r}")
         return cls(
             endpoint_id=endpoint,
             api_key=key,
@@ -109,7 +121,8 @@ class ImageSettings:
             job_timeout=float(_int(env, "IMAGE_JOB_TIMEOUT_SECONDS", 900)),
             max_browse_images_per_turn=_int(env, "IMAGE_MAX_BROWSE_IMAGES_PER_TURN", 10),
             max_drip_seconds=_int(env, "IMAGE_MAX_DRIP_SECONDS", 120),
-            outputs_dir=Path(outputs_raw) if outputs_raw else None,
+            outputs_dir=outputs_dir,
+            decode_as=env.get("PI_RUN_AS", "pi") or None,
         )
 
     def cost(self, seconds: float) -> str:
@@ -393,7 +406,7 @@ class ImageBroker:
         self._browse_room(1)
         # Always a JPEG preview: full-size PNGs stay on the image volume.
         if self.s.outputs_dir is not None:
-            data = _local_encode_jpeg(self.s.outputs_dir, file, max_side)
+            data = _local_encode_jpeg(self.s.outputs_dir, file, max_side, run_as=self.s.decode_as)
             image = PendingImage(Path(file).stem + ".jpg", "image/jpeg", data)
         else:
             out = self._gpu({"action": "fetch_image", "file": file, "max_side": max_side})
@@ -446,7 +459,7 @@ class ImageBroker:
             )
 
         if self.s.outputs_dir is not None:
-            images, sources, errors = _local_fetch_batch(self.s.outputs_dir, files, max_side)
+            images, sources, errors = _local_fetch_batch(self.s.outputs_dir, files, max_side, run_as=self.s.decode_as)
             partial = bool(errors)
             skipped: list[str] = []
         else:
@@ -492,7 +505,13 @@ class ImageBroker:
 
 
 def _is_output_image(p: Path) -> bool:
-    return p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith(".") and p.name not in SKIP_NAMES
+    return (
+        not p.is_symlink()
+        and p.is_file()
+        and p.suffix.lower() in IMAGE_EXTENSIONS
+        and not p.name.startswith(".")
+        and p.name not in SKIP_NAMES
+    )
 
 
 def _safe_local_path(outputs_dir: Path, rel: str) -> Path:
@@ -506,7 +525,12 @@ def _safe_local_path(outputs_dir: Path, rel: str) -> Path:
 
 
 def _local_list_outputs(outputs_dir: Path, prefix: str, pattern: str, offset: int, limit: int) -> dict:
-    run_dirs = sorted(d for d in outputs_dir.iterdir() if d.is_dir() and not d.name.startswith(".")) if outputs_dir.is_dir() else []
+    root = outputs_dir.resolve()
+    run_dirs = (
+        sorted(d for d in root.iterdir() if not d.is_symlink() and d.is_dir() and not d.name.startswith("."))
+        if root.is_dir()
+        else []
+    )
     if not prefix and not pattern:
         runs = [
             {
@@ -538,29 +562,48 @@ def _local_list_outputs(outputs_dir: Path, prefix: str, pattern: str, offset: in
     return {"mode": "files", "total": len(files), "offset": offset, "limit": limit, "files": files[offset : offset + limit]}
 
 
-def _local_encode_jpeg(outputs_dir: Path, rel: str, max_side: int) -> bytes:
+def _local_encode_jpeg(outputs_dir: Path, rel: str, max_side: int, *, run_as: str | None = "pi") -> bytes:
+    """Decode and JPEG-encode an image in a short-lived unprivileged subprocess
+    with a clean environment, rlimits, and a timeout so untrusted image bytes
+    are never parsed inside the root handler process."""
     path = _safe_local_path(outputs_dir, rel)
     if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
         raise ImageError(f"image not found: {rel}")
+    cmd = [sys.executable, str(ENCODE_HELPER), str(path), str(max_side)]
+    if run_as and os.geteuid() == 0:
+        cmd = ["/usr/sbin/runuser", "-u", run_as, "--", *cmd]
+    # Strict allow-list environment: no handler secrets reach the decoder.
+    clean_env = {"PATH": "/usr/bin:/bin"}
     try:
-        with Image.open(path) as img:
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-            img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85, optimize=True)
-            return buf.getvalue()
-    except Exception as e:
-        raise ImageError(f"could not read image {rel}: {type(e).__name__}") from None
+        proc = subprocess.run(
+            cmd,
+            env=clean_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=DECODE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ImageError(f"timed out decoding image {rel}") from None
+    except OSError as e:
+        raise ImageError(f"could not start image decoder for {rel}: {type(e).__name__}") from None
+    if proc.returncode != 0 or not proc.stdout:
+        detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        reason = detail[-1][:160] if detail else f"exit {proc.returncode}"
+        raise ImageError(f"could not read image {rel}: {reason}")
+    return proc.stdout
 
 
-def _local_fetch_batch(outputs_dir: Path, files: list[str], max_side: int) -> tuple[list[PendingImage], list[str], list[dict[str, str]]]:
+def _local_fetch_batch(
+    outputs_dir: Path, files: list[str], max_side: int, *, run_as: str | None = "pi"
+) -> tuple[list[PendingImage], list[str], list[dict[str, str]]]:
     images: list[PendingImage] = []
     sources: list[str] = []
     errors: list[dict[str, str]] = []
     for rel in files:
         try:
-            data = _local_encode_jpeg(outputs_dir, rel, max_side)
+            data = _local_encode_jpeg(outputs_dir, rel, max_side, run_as=run_as)
         except ImageError as e:
             errors.append({"file": rel, "error": str(e)})
             continue
@@ -601,8 +644,9 @@ def status_line(settings: ImageSettings | None, ledger: UsageLedger) -> str:
     if settings is None:
         return "• images: off (IMAGE_ENDPOINT_ID / IMAGE_RUNPOD_KEY not set)"
     today = ledger.get()
+    mode = "shared volume" if settings.outputs_dir is not None else "via GPU worker"
     return (
-        f"• images: on, today {today['jobs']}/{settings.max_jobs_per_day} workflows, "
+        f"• images: on ({mode}), today {today['jobs']}/{settings.max_jobs_per_day} workflows, "
         f"GPU ≈{today['gpu_seconds']:.0f} s{settings.cost(today['gpu_seconds'])}"
     )
 

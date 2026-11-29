@@ -125,12 +125,29 @@ while after the job ends.
 
 ### Shared-volume local browsing (`IMAGE_OUTPUTS_DIR`)
 
-When the chat worker and image worker mount the same network volume, set
-`IMAGE_OUTPUTS_DIR=/runpod-volume/outputs` on the chat worker. `list`,
-`fetch`, and `fetch_batch` then read and JPEG-encode directly from local
-disk on the CPU worker (zero GPU calls), while keeping the same CLI, caps,
-path checks, and paced posting. `run` and `models` still call the GPU
-endpoint.
+A Runpod serverless endpoint mounts one network volume at `/runpod-volume`.
+If both the chat worker and the image worker mount the **same** network
+volume, you can set `IMAGE_OUTPUTS_DIR=/runpod-volume/outputs` on the chat
+worker so `list`, `fetch`, and `fetch_batch` read and JPEG-encode directly
+from local disk (inside a short-lived unprivileged subprocess with memory and
+time limits) instead of waking the GPU endpoint. `run` and `models` still
+call the GPU endpoint.
+
+**Security trade-off and conditions:** sharing a volume means the GPU worker
+— where ComfyUI runs Pi-written workflows as root — can read the chat
+worker's `matrix/` directory (access token and crypto store archive) and
+`sessions/` directory (conversation history). Only enable this if you accept
+that trade-off and meet these conditions:
+
+- **Encrypt the crypto store at rest:** `MATRIX_CRYPTO_STORE_PASSPHRASE` is
+  required when `IMAGE_OUTPUTS_DIR` is set with `MATRIX_E2EE=1` (enforced on
+  startup).
+- **Keep the GPU worker trusted:** do not install ComfyUI custom nodes that
+  execute arbitrary code, and set `MIN_FREE_GB` high enough (e.g. `5`) so GPU
+  batches cannot fill the shared volume.
+- **Same datacenter:** both endpoints must run in a datacenter with both CPU
+  and GPU capacity, and migrating from two volumes requires moving `matrix/`,
+  `sessions/`, `work/`, and `home/` onto the shared volume.
 
 ## Adding another backend
 

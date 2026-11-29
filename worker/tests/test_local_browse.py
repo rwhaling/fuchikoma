@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.images import ImageBroker, ImageSettings, UsageLedger
+from core.app import ConfigError, Settings
+from core.images import ImageBroker, ImageSettings, UsageLedger, status_line
+
+CONTRACTS = Path(__file__).resolve().parents[2] / "contracts" / "image-worker"
 
 
 class ExplodingEndpoint:
@@ -31,23 +36,96 @@ def _make_png(path: Path, size=(64, 48), color=(40, 120, 200)) -> None:
 
 def _broker(tmp_path: Path, outputs_dir: Path, **kwargs) -> tuple[ImageBroker, ExplodingEndpoint]:
     ep = ExplodingEndpoint()
-    settings = ImageSettings(endpoint_id="ep-1", api_key="k-secret", outputs_dir=outputs_dir, **kwargs)
+    settings = ImageSettings(
+        endpoint_id="ep-1", api_key="k-secret", outputs_dir=outputs_dir, decode_as=None, **kwargs
+    )
     ledger = UsageLedger(tmp_path / "usage.json", lambda: 1700000000.0)
     return ImageBroker(settings, ep, ledger, "fk-test"), ep
 
 
-def test_settings_from_env_parses_outputs_dir():
-    s = ImageSettings.from_env({
+def _assert_same_shape(actual, example, path="$") -> None:
+    """Same recursive JSON-type check as image-worker/tests/test_contract.py."""
+    if isinstance(example, bool):
+        assert isinstance(actual, bool), f"{path}: expected bool, got {type(actual).__name__}"
+    elif isinstance(example, (int, float)):
+        assert isinstance(actual, (int, float)) and not isinstance(actual, bool), (
+            f"{path}: expected number, got {type(actual).__name__}"
+        )
+    elif isinstance(example, str):
+        assert isinstance(actual, str), f"{path}: expected str, got {type(actual).__name__}"
+    elif isinstance(example, list):
+        assert isinstance(actual, list), f"{path}: expected list, got {type(actual).__name__}"
+        if example:
+            assert actual, f"{path}: expected non-empty list"
+            for i, item in enumerate(actual):
+                _assert_same_shape(item, example[0], f"{path}[{i}]")
+    elif isinstance(example, dict):
+        assert isinstance(actual, dict), f"{path}: expected dict, got {type(actual).__name__}"
+        for k, v in example.items():
+            assert k in actual, f"{path}: missing key {k!r}"
+            _assert_same_shape(actual[k], v, f"{path}.{k}")
+
+
+def _base_env(outputs_dir: str | None = None, *, e2ee: bool = False, passphrase: str = "") -> dict[str, str]:
+    env = {
+        "MATRIX_ROOM_ID": "!room:example.org",
+        "MATRIX_HUMAN_USERS": "@owner:example.org",
+        "MATRIX_BOT_USER": "@bot:example.org",
         "IMAGE_ENDPOINT_ID": "ep-1",
         "IMAGE_RUNPOD_KEY": "k-secret",
-        "IMAGE_OUTPUTS_DIR": "/runpod-volume/outputs",
-    })
-    assert s is not None
-    assert s.outputs_dir == Path("/runpod-volume/outputs")
+    }
+    if outputs_dir is not None:
+        env["IMAGE_OUTPUTS_DIR"] = outputs_dir
+    if e2ee:
+        from core.recovery_key import RecoveryKey
 
-    s_none = ImageSettings.from_env({"IMAGE_ENDPOINT_ID": "ep-1", "IMAGE_RUNPOD_KEY": "k-secret"})
+        env["MATRIX_E2EE"] = "1"
+        env["MATRIX_BOT_PASSWORD"] = "pw-secret"
+        env["MATRIX_BOT_RECOVERY_KEY"] = RecoveryKey(b"\x01" * 32, b"\x02" * 32).encode()
+        if passphrase:
+            env["MATRIX_CRYPTO_STORE_PASSPHRASE"] = passphrase
+    return env
+
+
+def test_settings_from_env_validates_outputs_dir_and_e2ee_passphrase(tmp_path: Path):
+    out = tmp_path / "outputs"
+    out.mkdir()
+
+    s = ImageSettings.from_env(_base_env(str(out)))
+    assert s is not None
+    assert s.outputs_dir == out
+
+    s_none = ImageSettings.from_env(_base_env())
     assert s_none is not None
     assert s_none.outputs_dir is None
+
+    # Relative path is refused
+    with pytest.raises(ConfigError, match="absolute"):
+        Settings.from_env(_base_env("relative/outputs"))
+
+    # Missing directory is refused
+    with pytest.raises(ConfigError, match="does not exist"):
+        Settings.from_env(_base_env(str(tmp_path / "does-not-exist")))
+
+    # Shared volume + E2EE without MATRIX_CRYPTO_STORE_PASSPHRASE is refused
+    with pytest.raises(ConfigError, match="MATRIX_CRYPTO_STORE_PASSPHRASE"):
+        Settings.from_env(_base_env(str(out), e2ee=True, passphrase=""))
+
+    # Shared volume + E2EE WITH passphrase succeeds
+    ok = Settings.from_env(_base_env(str(out), e2ee=True, passphrase="strong-passphrase"))
+    assert ok.images is not None
+    assert ok.images.outputs_dir == out
+
+
+def test_status_line_shows_browse_mode(tmp_path: Path):
+    out = tmp_path / "outputs"
+    out.mkdir()
+    ledger = UsageLedger(tmp_path / "usage.json", lambda: 1700000000.0)
+
+    local_s = ImageSettings(endpoint_id="ep-1", api_key="k", outputs_dir=out)
+    remote_s = ImageSettings(endpoint_id="ep-1", api_key="k", outputs_dir=None)
+    assert "images: on (shared volume)" in status_line(local_s, ledger)
+    assert "images: on (via GPU worker)" in status_line(remote_s, ledger)
 
 
 def test_local_list_runs_and_files_never_calls_gpu(tmp_path: Path):
@@ -113,23 +191,74 @@ def test_local_fetch_and_fetch_batch_encode_jpeg_with_zero_gpu(tmp_path: Path):
     assert broker.summary() == "🖼 2 saved images, local disk"
 
 
-def test_local_fetch_refuses_symlink_escape_and_enforces_caps(tmp_path: Path):
+def test_local_list_and_fetch_refuse_symlink_escapes_and_enforce_caps(tmp_path: Path):
     out = tmp_path / "outputs"
-    secret_img = tmp_path / "outside.png"
+    secret_dir = tmp_path / "outside_dir"
+    secret_img = secret_dir / "private_photo.png"
     _make_png(secret_img)
     (out / "run-a").mkdir(parents=True)
-    (out / "run-a" / "escape.png").symlink_to(secret_img)
     _make_png(out / "run-a" / "ok.png")
+    # Symlinked file inside a normal run dir
+    (out / "run-a" / "escape.png").symlink_to(secret_img)
+    # Symlinked run directory pointing outside outputs/
+    (out / "run-sym").symlink_to(secret_dir)
 
     broker, ep = _broker(tmp_path, out, max_browse_images_per_turn=1)
 
+    # Listing must ignore both the symlinked run dir and the symlinked file
+    runs = broker.handle({"action": "list"})
+    assert [r["name"] for r in runs["runs"]] == ["run-a"]
+    assert runs["runs"][0]["count"] == 1
+
+    sym_files = broker.handle({"action": "list", "prefix": "run-sym"})
+    assert sym_files["files"] == []
+
+    a_files = broker.handle({"action": "list", "prefix": "run-a"})
+    assert [f["path"] for f in a_files["files"]] == ["run-a/ok.png"]
+
+    # Fetch refuses symlink escapes
     escaped = broker.handle({"action": "fetch", "file": "run-a/escape.png"})
     assert escaped["ok"] is False
     assert "escapes" in escaped["error"]
 
+    escaped_dir = broker.handle({"action": "fetch", "file": "run-sym/private_photo.png"})
+    assert escaped_dir["ok"] is False
+    assert "escapes" in escaped_dir["error"]
+
+    # Browse cap still enforced
     ok1 = broker.handle({"action": "fetch", "file": "run-a/ok.png"})
     assert ok1["ok"] is True
     capped = broker.handle({"action": "fetch", "file": "run-a/ok.png"})
     assert capped["ok"] is False
     assert "0 more images" in capped["error"]
+    assert ep.calls == 0
+
+
+def test_local_browse_matches_contract_shapes(tmp_path: Path):
+    """Hold the local browse path to the same contracts/image-worker/ shapes as the remote path."""
+    out = tmp_path / "outputs"
+    _make_png(out / "run-a" / "img_01_v2.png")
+    _make_png(out / "run-a" / "img_02_v2.png")
+    _make_png(out / "run-b" / "img_03_v1.png")
+
+    broker, ep = _broker(tmp_path, out)
+
+    runs_ex = json.loads((CONTRACTS / "list_outputs.runs.response.json").read_text())
+    runs_ex.pop("status", None)
+    runs_resp = broker.handle({"action": "list"})
+    _assert_same_shape(runs_resp, runs_ex)
+
+    files_ex = json.loads((CONTRACTS / "list_outputs.files.response.json").read_text())
+    files_ex.pop("status", None)
+    files_resp = broker.handle({"action": "list", "prefix": "run-a", "glob": "*_v2.png"})
+    _assert_same_shape(files_resp, files_ex)
+
+    batch_ex = json.loads((CONTRACTS / "fetch_batch.response.json").read_text())
+    batch_ex.pop("status", None)
+    batch_resp = broker.handle({
+        "action": "fetch_batch",
+        "files": ["run-a/img_01_v2.png", "run-a/img_02_v2.png", "run-a/missing.png"],
+        "max_side": 1280,
+    })
+    _assert_same_shape(batch_resp, batch_ex)
     assert ep.calls == 0

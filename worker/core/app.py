@@ -108,6 +108,11 @@ class Settings:
             images = ImageSettings.from_env(env)
         except ValueError as e:
             raise ConfigError(f"image settings: {e}") from None
+        if images is not None and images.outputs_dir is not None and e2ee:
+            if not env.get("MATRIX_CRYPTO_STORE_PASSPHRASE", "").strip():
+                raise ConfigError(
+                    "MATRIX_CRYPTO_STORE_PASSPHRASE is required when IMAGE_OUTPUTS_DIR is set with MATRIX_E2EE=1"
+                )
         return cls(
             homeserver=env.get("MATRIX_HOMESERVER", cls.homeserver),
             room_id=env["MATRIX_ROOM_ID"].strip(),

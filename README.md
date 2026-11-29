@@ -111,6 +111,7 @@ them as `{{ RUNPOD_SECRET_<name> }}`.
 | `IMAGE_RUNPOD_KEY` | for images (secret) | A scoped Runpod key for the image endpoint only; held by the handler, never by Pi |
 | `IMAGE_MAX_JOBS_PER_REQUEST`, `_PER_TURN`, `_PER_DAY`, `IMAGE_MAX_CALLS_PER_TURN` | no | Caps; defaults 4, 8, 40 workflows and 6 GPU calls per turn |
 | `IMAGE_MAX_BROWSE_IMAGES_PER_TURN`, `IMAGE_MAX_DRIP_SECONDS` | no | Browsing saved images: default 10 images and 120 s of paced posting per turn |
+| `IMAGE_OUTPUTS_DIR` | no | Optional absolute path (e.g. `/runpod-volume/outputs`) when both endpoints share one volume: browses locally with zero GPU calls (requires `MATRIX_CRYPTO_STORE_PASSPHRASE` with E2EE; see `docs/image-api.md`) |
 | `IMAGE_GPU_PRICE_PER_HOUR` | no | The image GPU's $/hour, so replies and `!status` show a cost estimate |
 | `IMAGE_IDLE_SECONDS`, `IMAGE_JOB_TIMEOUT_SECONDS` | no | Default 30 (match the image endpoint's idle timeout) and 900 (cancel a job after this) |
 
