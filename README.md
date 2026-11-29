@@ -20,6 +20,8 @@ You (Element)                matrix.org                 Cloudflare Worker       
   since the last position, and answers every new `m.text` from you. Two
   commands are handled locally: `!new` starts a fresh session and `!status`
   reports worker info. Everything else is one Pi turn, replied as `m.notice`.
+- **docs/architecture.md** maps every component, the message path, trust
+  boundaries and which secrets each part holds.
 - **docs/plan.md** is the full design and implementation plan. It includes
   the end-to-end encryption phase (Part B) and future work (Part C).
 

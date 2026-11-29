@@ -2,8 +2,9 @@
 
 Instructions for coding agents that maintain this repo. Claude Code reads
 this file automatically; point other agents at it. Read this first, then
-`README.md` (runbook) and `docs/plan.md` (full design, encryption phase,
-future work).
+`README.md` (runbook), `docs/architecture.md` (components, trust
+boundaries, who holds which secret) and `docs/plan.md` (full design,
+encryption phase, future work).
 
 This is **not** the bot's own prompt. The deployed Pi agent's instructions
 live in `worker/templates/AGENTS.md` and are baked into the image. The
