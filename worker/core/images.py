@@ -221,6 +221,18 @@ class RunpodEndpoint:
             raise ImageError(f"the image job ended {status}" + (f": {detail}" if detail else ""))
         return JobResult(job_id, data.get("output"), int(data.get("executionTime") or 0), int(data.get("delayTime") or 0))
 
+    def submit(self, job_input: dict) -> str:
+        """Queue one job on the endpoint and return its job_id without waiting."""
+        data = self._call("POST", "/run", {"input": job_input})
+        job_id = str(data.get("id") or "")
+        if not job_id:
+            raise ImageError("the image endpoint didn't return a job id")
+        return job_id
+
+    def status(self, job_id: str) -> dict:
+        """Fetch current status of a previously submitted job without polling."""
+        return self._call("GET", f"/status/{job_id}")
+
     def _cancel(self, job_id: str) -> None:
         try:
             self._call("POST", f"/cancel/{job_id}")
@@ -274,7 +286,7 @@ class ImageBroker:
     """Handles one Pi turn's image requests. Not thread-safe; the socket
     server handles one connection at a time."""
 
-    ACTIONS = ("status", "models", "run", "fetch", "list", "fetch_batch")
+    ACTIONS = ("status", "models", "run", "submit", "job_status", "fetch", "list", "fetch_batch")
 
     def __init__(self, settings: ImageSettings, endpoint: RunpodEndpoint, ledger: UsageLedger, run_prefix: str):
         self.s = settings
@@ -283,6 +295,7 @@ class ImageBroker:
         self.run_prefix = run_prefix
         self.calls = 0
         self.turn_jobs = 0
+        self.submitted_jobs = 0
         self.turn_seconds = 0.0
         self.browse_images = 0
         self.drip_seconds = 0.0
@@ -346,7 +359,7 @@ class ImageBroker:
         out = self._gpu({"action": "list_models"})
         return {"models": out.get("models", {}), "disk": out.get("disk", {})}
 
-    def _run(self, req: dict) -> dict:
+    def _validate_run_jobs(self, req: dict) -> list[dict]:
         jobs = req.get("jobs")
         if not isinstance(jobs, list) or not jobs:
             raise ImageError("run needs a non-empty 'jobs' list of {id, workflow}")
@@ -365,7 +378,11 @@ class ImageBroker:
         used = self.ledger.get()["jobs"]
         if used + n > self.s.max_jobs_per_day:
             raise ImageError(f"today's image limit is {self.s.max_jobs_per_day} workflows; {max(0, self.s.max_jobs_per_day - used)} left")
+        return clean
 
+    def _run(self, req: dict) -> dict:
+        clean = self._validate_run_jobs(req)
+        n = len(clean)
         run_id = f"{self.run_prefix}-{self.calls + 1}"
         out = self._gpu(
             {"action": "run_batch", "run_id": run_id, "jobs": clean, "return_previews": True, "contact_sheet": True},
@@ -390,6 +407,53 @@ class ImageBroker:
             "posted": bool(req.get("post", True)) and bool(images),
             "jobs_left_today": max(0, self.s.max_jobs_per_day - today["jobs"]),
         }
+
+    def _submit(self, req: dict) -> dict:
+        """Fire-and-forget batch submission: queues run_batch on the GPU endpoint
+        without waiting, so outputs can be browsed from the volume as they land."""
+        clean = self._validate_run_jobs(req)
+        if self.calls >= self.s.max_calls_per_turn:
+            raise ImageError(f"this turn already used its {self.s.max_calls_per_turn} image-endpoint calls")
+        n = len(clean)
+        run_id = f"{self.run_prefix}-{self.calls + 1}"
+        self.calls += 1
+        job_id = self.endpoint.submit(
+            {"action": "run_batch", "run_id": run_id, "jobs": clean, "return_previews": False, "contact_sheet": False}
+        )
+        self.turn_jobs += n
+        self.submitted_jobs += n
+        today = self.ledger.add(n, 0.0)
+        return {
+            "job_id": job_id,
+            "run_id": run_id,
+            "count": n,
+            "status": "IN_QUEUE",
+            "jobs_left_today": max(0, self.s.max_jobs_per_day - today["jobs"]),
+        }
+
+    def _job_status(self, req: dict) -> dict:
+        job_id = req.get("job_id")
+        if not isinstance(job_id, str) or not 1 <= len(job_id) <= 128 or not all(
+            c.isalnum() or c in "-_" for c in job_id
+        ):
+            raise ImageError("job_status needs a valid 'job_id' (letters, digits, '-', '_')")
+        data = self.endpoint.status(job_id)
+        out = data.get("output") if isinstance(data.get("output"), dict) else {}
+        reply: dict[str, Any] = {
+            "job_id": job_id,
+            "status": str(data.get("status") or "UNKNOWN"),
+            "execution_ms": int(data.get("executionTime") or 0),
+            "delay_ms": int(data.get("delayTime") or 0),
+        }
+        if out:
+            for k in ("run_id", "count", "partial", "errors", "skipped"):
+                if k in out:
+                    reply[k] = out[k]
+            if out.get("status") == "error" and out.get("error"):
+                reply["error"] = str(out["error"])[:300]
+        elif data.get("error"):
+            reply["error"] = str(data["error"])[:300]
+        return reply
 
     def _browse_room(self, n: int) -> None:
         left = self.s.max_browse_images_per_turn - self.browse_images
@@ -493,13 +557,16 @@ class ImageBroker:
         if not self.calls and not self.browse_images:
             return ""
         bits = []
-        if self.turn_jobs:
-            bits.append(f"{self.turn_jobs} workflow{'s' if self.turn_jobs != 1 else ''}")
+        sync_jobs = self.turn_jobs - self.submitted_jobs
+        if sync_jobs:
+            bits.append(f"{sync_jobs} workflow{'s' if sync_jobs != 1 else ''}")
+        if self.submitted_jobs:
+            bits.append(f"{self.submitted_jobs} queued async")
         if self.browse_images:
             bits.append(f"{self.browse_images} saved image{'s' if self.browse_images != 1 else ''}")
-        if self.calls:
+        if self.turn_seconds > 0:
             bits.append(f"image GPU ≈{self.turn_seconds:.0f} s{self.s.cost(self.turn_seconds)}")
-        else:
+        elif not self.calls:
             bits.append("local disk")
         return "🖼 " + ", ".join(bits)
 
