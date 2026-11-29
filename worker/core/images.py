@@ -158,7 +158,11 @@ class RunpodEndpoint:
             raise ImageError("the image endpoint returned something that isn't JSON") from None
         return data if isinstance(data, dict) else {}
 
-    def run(self, job_input: dict) -> JobResult:
+    def run(self, job_input: dict, cancel: threading.Event | None = None) -> JobResult:
+        """`cancel`, when set (the Pi turn ended), stops the wait at once and
+        cancels the Runpod job, so nothing outlives the turn."""
+        if cancel is not None and cancel.is_set():
+            raise ImageError("the Pi turn has ended")
         data = self._call("POST", "/run", {"input": job_input})
         job_id = str(data.get("id") or "")
         if not job_id:
@@ -166,19 +170,30 @@ class RunpodEndpoint:
         deadline = self.clock() + self.timeout
         status = data.get("status")
         while status not in TERMINAL:
+            if cancel is not None and cancel.is_set():
+                self._cancel(job_id)
+                raise ImageError("the Pi turn ended, so the image job was cancelled")
             if self.clock() >= deadline:
-                try:
-                    self._call("POST", f"/cancel/{job_id}")
-                except ImageError:
-                    pass
+                self._cancel(job_id)
                 raise ImageError(f"the image job didn't finish within {self.timeout / 60:.0f} min and was cancelled")
-            self.sleep(self.poll)
+            if cancel is not None:
+                cancel.wait(self.poll)  # wakes at once when the turn ends
+            else:
+                self.sleep(self.poll)
+            if cancel is not None and cancel.is_set():
+                continue  # cancel before polling again
             data = self._call("GET", f"/status/{job_id}")
             status = data.get("status")
         if status != "COMPLETED":
             detail = str(data.get("error") or "")[:300]
             raise ImageError(f"the image job ended {status}" + (f": {detail}" if detail else ""))
         return JobResult(job_id, data.get("output"), int(data.get("executionTime") or 0), int(data.get("delayTime") or 0))
+
+    def _cancel(self, job_id: str) -> None:
+        try:
+            self._call("POST", f"/cancel/{job_id}")
+        except ImageError:
+            pass
 
 
 # --- usage -----------------------------------------------------------------------
@@ -237,6 +252,9 @@ class ImageBroker:
         self.turn_jobs = 0
         self.turn_seconds = 0.0
         self.to_post: list[PendingImage] = []
+        # Set by ImageSocket when the turn ends: stops any running poll and
+        # refuses further requests.
+        self.cancel = threading.Event()
 
     # Every reply is {"ok": true, ...} or {"ok": false, "error": "..."}.
     def handle(self, request: Any) -> dict:
@@ -267,7 +285,7 @@ class ImageBroker:
         if self.calls >= self.s.max_calls_per_turn:
             raise ImageError(f"this turn already used its {self.s.max_calls_per_turn} image-endpoint calls")
         self.calls += 1
-        result = self.endpoint.run(job_input)
+        result = self.endpoint.run(job_input, cancel=self.cancel)
         seconds = (result.execution_ms + result.delay_ms) / 1000 + self.s.idle_seconds
         self.turn_seconds += seconds
         self.turn_jobs += jobs
@@ -458,6 +476,10 @@ class ImageSocket:
         return self
 
     def __exit__(self, *exc) -> None:
+        # First stop any request still polling Runpod (Pi may have been killed
+        # mid-request): shutdown() waits for the request in progress, and an
+        # image job can otherwise run for IMAGE_JOB_TIMEOUT_SECONDS.
+        self.broker.cancel.set()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

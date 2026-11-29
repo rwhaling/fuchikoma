@@ -60,7 +60,7 @@ class FakeEndpoint:
         self.exec_ms = exec_ms
         self.delay_ms = delay_ms
 
-    def run(self, job_input):
+    def run(self, job_input, cancel=None):
         self.inputs.append(job_input)
         action = job_input["action"]
         out = self.outputs.get(action) or contract(f"{action}.response.json")
@@ -446,3 +446,62 @@ def test_image_key_is_scrubbed_from_replies(tmp_path):
     bot, _ = image_bot(tmp_path, fake, lambda vol, p: PiResult(True, f"key={KEY}", 0, "", False, 0.1))
     bot.run()
     assert KEY not in fake.sent[0][1] and "[redacted]" in fake.sent[0][1]
+
+
+# --- the turn ending mid-request -----------------------------------------------------
+
+
+class NeverFinishes:
+    """A Runpod API whose job stays IN_PROGRESS; records every call."""
+
+    def __init__(self):
+        import threading
+
+        self.calls = []
+        self.polling = threading.Event()
+
+    def request(self, method, url, **kw):
+        self.calls.append((method, url))
+        if url.endswith("/run"):
+            return FakeResp(200, {"id": "j7", "status": "IN_QUEUE"})
+        if "/status/" in url:
+            self.polling.set()
+            return FakeResp(200, {"id": "j7", "status": "IN_PROGRESS"})
+        return FakeResp(200, {"id": "j7", "status": "CANCELLED"})
+
+
+def test_cancel_stops_the_poll_and_cancels_the_job():
+    import threading
+
+    http = NeverFinishes()
+    cancel = threading.Event()
+    ep = RunpodEndpoint("img-endpoint", KEY, timeout=900, poll=0.05, http=http, base="https://api.example/v2")
+    threading.Timer(0.2, cancel.set).start()
+    started = time.monotonic()
+    with pytest.raises(ImageError, match="turn ended"):
+        ep.run({"action": "list_models"}, cancel=cancel)
+    assert time.monotonic() - started < 2
+    assert http.calls[-1] == ("POST", "https://api.example/v2/img-endpoint/cancel/j7")
+    with pytest.raises(ImageError, match="has ended"):
+        ep.run({"action": "list_models"}, cancel=cancel)  # nothing new once the turn is over
+
+
+def test_socket_exit_does_not_wait_for_a_running_image_job(tmp_path):
+    http = NeverFinishes()
+    endpoint = RunpodEndpoint("img-endpoint", KEY, timeout=900, poll=0.05, http=http, base="https://api.example/v2")
+    broker = ImageBroker(settings(), endpoint, UsageLedger(tmp_path / "u.json"), "fk-test")
+    sock = ImageSocket(broker, None, tmp_root=str(tmp_path)).__enter__()
+    env = {"PATH": os.environ["PATH"], SOCKET_ENV: sock.path}
+    proc = subprocess.Popen([sys.executable, str(CLI), "models"], cwd=tmp_path, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert http.polling.wait(10), "the request never reached the poll loop"
+        started = time.monotonic()
+        sock.__exit__(None, None, None)  # what the Bot does when the Pi turn ends
+        assert time.monotonic() - started < 3
+        assert ("POST", "https://api.example/v2/img-endpoint/cancel/j7") in http.calls
+        _, err = proc.communicate(timeout=10)
+        assert proc.returncode == 1 and "turn ended" in err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
