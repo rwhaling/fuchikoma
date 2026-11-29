@@ -103,9 +103,13 @@ are separate and may be in different datacenters.
   but not `matrix/` or `sessions/`. Anything that reaches Pi, including web
   pages and files, should be treated as able to steer it, so Pi gets no key
   it doesn't need.
-- **The image worker** holds no chat credentials and can't reach the chat
-  volume. If it were compromised, it would expose GPU time, its models and
-  outputs, and at most the download tokens.
+- **The image worker** holds no chat credentials and, in the default
+  two-volume layout, can't reach the chat volume. If it were compromised, it
+  would expose GPU time, its models and outputs, and at most the download
+  tokens. *(Optional shared-volume mode via `IMAGE_OUTPUTS_DIR` trades away
+  that volume boundary for zero-GPU local browsing — the GPU worker can then
+  read `matrix/` and `sessions/`, so `MATRIX_CRYPTO_STORE_PASSPHRASE` is
+  enforced in E2EE mode; see `docs/image-api.md`.)*
 - **Each caller gets its own scoped Runpod key**: the relay's key reaches
   only the chat endpoint, the handler's `IMAGE_RUNPOD_KEY` only the image
   endpoint.

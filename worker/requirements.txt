@@ -1,5 +1,6 @@
 requests>=2.32,<3
 runpod==2.4.0
+Pillow>=12,<13
 # E2EE: vodozemac-based matrix-nio fork with cross-signing (see docs/e2ee-spike.md).
 # Pinned exactly: the fork releases often.
 mindroom-nio[e2e]==1.4.4

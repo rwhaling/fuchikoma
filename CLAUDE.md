@@ -38,8 +38,11 @@ Element → matrix.org → HTTP pusher → relay/ (Cloudflare Worker, free plan)
 - State lives on the network volume at `/runpod-volume` (layout in
   `worker/core/state.py` and the README).
 - `image-worker/` is a separate GPU worker: headless ComfyUI on its own Runpod
-  endpoint and its own volume (models, outputs). It came from the former
-  `fuchikoma-image` repo, and its image is still
+  endpoint and (by default) its own volume (models, outputs). Optionally both
+  endpoints may mount one shared volume with `IMAGE_OUTPUTS_DIR` set on the
+  chat worker for zero-GPU local browsing (see `docs/image-api.md` for the
+  trust trade-off and required `MATRIX_CRYPTO_STORE_PASSPHRASE`). It came from
+  the former `fuchikoma-image` repo, and its image is still
   `ghcr.io/<owner>/fuchikoma-image`. It doesn't import from `worker/`.
 - Images reach the chat through `worker/core/images.py`. During a Pi turn the
   root handler serves a Unix socket; Pi runs `fuchikoma-image` to ask it for
