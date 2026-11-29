@@ -65,6 +65,10 @@ class ImageError(Exception):
     """A refusal or failure that is reported to Pi (never contains secrets)."""
 
 
+class JobNotFound(ImageError):
+    """Runpod returned HTTP 404 for a job id (expired or unknown)."""
+
+
 def _int(env: dict[str, str], name: str, default: int) -> int:
     raw = env.get(name, "").strip()
     if not raw:
@@ -82,7 +86,11 @@ class ImageSettings:
     max_jobs_per_request: int = 4
     max_jobs_per_turn: int = 8
     max_jobs_per_day: int = 40
+    max_async_jobs_per_request: int = 24
+    max_async_jobs_per_turn: int = 24
+    async_chunk_size: int = 8
     max_calls_per_turn: int = 6
+    max_status_checks_per_turn: int = 5
     gpu_price_per_hour: float | None = None
     idle_seconds: int = 30
     job_timeout: float = 900.0
@@ -109,12 +117,18 @@ class ImageSettings:
                 raise ValueError(f"IMAGE_OUTPUTS_DIR must be an absolute path (got {outputs_raw!r})")
             if not outputs_dir.is_dir():
                 raise ValueError(f"IMAGE_OUTPUTS_DIR does not exist or is not a directory: {outputs_raw!r}")
+        chunk_size = _int(env, "IMAGE_ASYNC_CHUNK_SIZE", 8)
+        if chunk_size < 1:
+            raise ValueError("IMAGE_ASYNC_CHUNK_SIZE must be >= 1")
         return cls(
             endpoint_id=endpoint,
             api_key=key,
             max_jobs_per_request=_int(env, "IMAGE_MAX_JOBS_PER_REQUEST", 4),
             max_jobs_per_turn=_int(env, "IMAGE_MAX_JOBS_PER_TURN", 8),
             max_jobs_per_day=_int(env, "IMAGE_MAX_JOBS_PER_DAY", 40),
+            max_async_jobs_per_request=_int(env, "IMAGE_MAX_ASYNC_JOBS_PER_REQUEST", 24),
+            max_async_jobs_per_turn=_int(env, "IMAGE_MAX_ASYNC_JOBS_PER_TURN", 24),
+            async_chunk_size=chunk_size,
             max_calls_per_turn=_int(env, "IMAGE_MAX_CALLS_PER_TURN", 6),
             gpu_price_per_hour=float(price) if price else None,
             idle_seconds=_int(env, "IMAGE_IDLE_SECONDS", 30),
@@ -182,6 +196,8 @@ class RunpodEndpoint:
             raise ImageError(f"could not reach the image endpoint: {type(e).__name__}") from None
         if resp.status_code in (401, 403):
             raise ImageError("the image endpoint rejected IMAGE_RUNPOD_KEY (expired, or not scoped to this endpoint?)")
+        if resp.status_code == 404:
+            raise JobNotFound("the image endpoint returned HTTP 404")
         if resp.status_code >= 400:
             raise ImageError(f"the image endpoint returned HTTP {resp.status_code}")
         try:
@@ -221,6 +237,22 @@ class RunpodEndpoint:
             raise ImageError(f"the image job ended {status}" + (f": {detail}" if detail else ""))
         return JobResult(job_id, data.get("output"), int(data.get("executionTime") or 0), int(data.get("delayTime") or 0))
 
+    def submit(self, job_input: dict) -> str:
+        """Queue one job on the endpoint and return its job_id without waiting."""
+        data = self._call("POST", "/run", {"input": job_input})
+        job_id = str(data.get("id") or "")
+        if not job_id:
+            raise ImageError("the image endpoint didn't return a job id")
+        return job_id
+
+    def status(self, job_id: str) -> dict:
+        """Fetch current status of a previously submitted job without polling."""
+        return self._call("GET", f"/status/{job_id}")
+
+    def cancel(self, job_id: str) -> dict:
+        """Cancel a previously submitted job."""
+        return self._call("POST", f"/cancel/{job_id}")
+
     def _cancel(self, job_id: str) -> None:
         try:
             self._call("POST", f"/cancel/{job_id}")
@@ -259,6 +291,95 @@ class UsageLedger:
         return data
 
 
+class AsyncJobStore:
+    """Tracks async jobs submitted through this broker (next to image_usage.json).
+
+    Enforces that job-status and job-cancel only touch jobs submitted by this
+    broker, maps expired 404s back to their run_id, and ensures each completed
+    chunk's GPU seconds are recorded in UsageLedger at most once.
+    """
+
+    MAX_GROUPS = 200
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def _load(self) -> dict[str, dict]:
+        raw = read_text(self.path)
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    def _save(self, data: dict[str, dict]) -> None:
+        if len(data) > self.MAX_GROUPS:
+            # Keep the most recently added groups.
+            keys = list(data.keys())[-self.MAX_GROUPS :]
+            data = {k: data[k] for k in keys}
+        atomic_write_text(self.path, json.dumps(data))
+
+    def record_chunk(self, run_id: str, job_id: str) -> None:
+        """Append one accepted chunk immediately so a later failure never leaves it untracked."""
+        data = self._load()
+        group = data.get(run_id) or {
+            "run_id": run_id,
+            "jobs": [],
+            "delay_recorded": False,
+            "idle_recorded": False,
+            "any_executed": False,
+        }
+        if not any(j.get("id") == job_id for j in group["jobs"]):
+            group["jobs"].append({"id": job_id, "recorded": False})
+        data[run_id] = group
+        self._save(data)
+
+    def lookup(self, ref: str) -> tuple[str, dict] | None:
+        """Find a group by run_id or by any of its chunk job_ids."""
+        data = self._load()
+        if ref in data:
+            return ref, data[ref]
+        for run_id, group in data.items():
+            if any(j.get("id") == ref for j in group.get("jobs", [])):
+                return run_id, group
+        return None
+
+    def record_terminal_gpu_seconds(
+        self, run_id: str, job_id: str, execution_ms: int, delay_ms: int, idle_seconds: int
+    ) -> float:
+        """Record GPU seconds for a terminal chunk at most once and return the delta added.
+
+        Avoids 2-3x over-counting across chunks in one batch:
+        - skips chunks that never executed (execution_ms == 0, e.g. cancelled in queue);
+        - counts delay_ms only on the first chunk that actually executed (cold start);
+        - adds idle_seconds once per batch once every chunk in the group is recorded.
+        """
+        data = self._load()
+        group = data.get(run_id)
+        if not group:
+            return 0.0
+        target = next((j for j in group.get("jobs", []) if j.get("id") == job_id), None)
+        if target is None or target.get("recorded"):
+            return 0.0
+        target["recorded"] = True
+        secs = 0.0
+        if execution_ms > 0:
+            secs += execution_ms / 1000.0
+            group["any_executed"] = True
+            if not group.get("delay_recorded"):
+                secs += delay_ms / 1000.0
+                group["delay_recorded"] = True
+        if (
+            group.get("any_executed")
+            and not group.get("idle_recorded")
+            and all(j.get("recorded") for j in group.get("jobs", []))
+        ):
+            secs += float(idle_seconds)
+            group["idle_recorded"] = True
+        self._save(data)
+        return secs
+
+
 # --- broker ----------------------------------------------------------------------
 
 
@@ -274,15 +395,18 @@ class ImageBroker:
     """Handles one Pi turn's image requests. Not thread-safe; the socket
     server handles one connection at a time."""
 
-    ACTIONS = ("status", "models", "run", "fetch", "list", "fetch_batch")
+    ACTIONS = ("status", "models", "run", "submit", "job_status", "job_cancel", "fetch", "list", "fetch_batch")
 
     def __init__(self, settings: ImageSettings, endpoint: RunpodEndpoint, ledger: UsageLedger, run_prefix: str):
         self.s = settings
         self.endpoint = endpoint
         self.ledger = ledger
+        self.async_jobs = AsyncJobStore(ledger.path.with_name("image_jobs.json"))
         self.run_prefix = run_prefix
         self.calls = 0
+        self.status_checks = 0
         self.turn_jobs = 0
+        self.submitted_jobs = 0
         self.turn_seconds = 0.0
         self.browse_images = 0
         self.drip_seconds = 0.0
@@ -306,11 +430,16 @@ class ImageBroker:
     def _status(self, _req: dict) -> dict:
         today = self.ledger.get()
         return {
+            "browse": "local" if self.s.outputs_dir is not None else "gpu",
             "limits": {
                 "jobs_per_request": self.s.max_jobs_per_request,
                 "jobs_per_turn": self.s.max_jobs_per_turn,
                 "jobs_per_day": self.s.max_jobs_per_day,
+                "async_jobs_per_request": self.s.max_async_jobs_per_request,
+                "async_jobs_per_turn": self.s.max_async_jobs_per_turn,
+                "async_chunk_size": self.s.async_chunk_size,
                 "gpu_calls_per_turn": self.s.max_calls_per_turn,
+                "status_checks_per_turn": self.s.max_status_checks_per_turn,
                 "browse_images_per_turn": self.s.max_browse_images_per_turn,
                 "fetch_batch_files": MAX_FETCH_BATCH,
                 "post_delay_seconds": MAX_POST_DELAY,
@@ -320,6 +449,7 @@ class ImageBroker:
             "turn": {
                 "jobs": self.turn_jobs,
                 "gpu_calls": self.calls,
+                "status_checks": self.status_checks,
                 "gpu_seconds": round(self.turn_seconds, 1),
                 "browse_images": self.browse_images,
                 "drip_seconds": self.drip_seconds,
@@ -346,7 +476,7 @@ class ImageBroker:
         out = self._gpu({"action": "list_models"})
         return {"models": out.get("models", {}), "disk": out.get("disk", {})}
 
-    def _run(self, req: dict) -> dict:
+    def _validate_run_jobs(self, req: dict, *, async_mode: bool = False) -> list[dict]:
         jobs = req.get("jobs")
         if not isinstance(jobs, list) or not jobs:
             raise ImageError("run needs a non-empty 'jobs' list of {id, workflow}")
@@ -358,14 +488,20 @@ class ImageBroker:
                 raise ImageError(f"job {i}'s workflow is larger than {self.s.max_workflow_bytes // 1024} KiB")
             clean.append({"id": str(job.get("id") or f"job_{i:03d}")[:64], "workflow": job["workflow"]})
         n = len(clean)
-        if n > self.s.max_jobs_per_request:
-            raise ImageError(f"at most {self.s.max_jobs_per_request} workflows per request (got {n})")
-        if self.turn_jobs + n > self.s.max_jobs_per_turn:
-            raise ImageError(f"this turn has {self.s.max_jobs_per_turn - self.turn_jobs} workflows left (asked for {n})")
+        per_req = self.s.max_async_jobs_per_request if async_mode else self.s.max_jobs_per_request
+        per_turn = self.s.max_async_jobs_per_turn if async_mode else self.s.max_jobs_per_turn
+        if n > per_req:
+            raise ImageError(f"at most {per_req} workflows per request (got {n})")
+        if self.turn_jobs + n > per_turn:
+            raise ImageError(f"this turn has {max(0, per_turn - self.turn_jobs)} workflows left (asked for {n})")
         used = self.ledger.get()["jobs"]
         if used + n > self.s.max_jobs_per_day:
             raise ImageError(f"today's image limit is {self.s.max_jobs_per_day} workflows; {max(0, self.s.max_jobs_per_day - used)} left")
+        return clean
 
+    def _run(self, req: dict) -> dict:
+        clean = self._validate_run_jobs(req)
+        n = len(clean)
         run_id = f"{self.run_prefix}-{self.calls + 1}"
         out = self._gpu(
             {"action": "run_batch", "run_id": run_id, "jobs": clean, "return_previews": True, "contact_sheet": True},
@@ -390,6 +526,149 @@ class ImageBroker:
             "posted": bool(req.get("post", True)) and bool(images),
             "jobs_left_today": max(0, self.s.max_jobs_per_day - today["jobs"]),
         }
+
+    def _submit(self, req: dict) -> dict:
+        """Fire-and-forget batch submission: splits large batches into budget-sized
+        run_batch chunks on the GPU endpoint (all writing into the same run_id)
+        without waiting, so outputs can be browsed as they land."""
+        clean = self._validate_run_jobs(req, async_mode=True)
+        n = len(clean)
+        chunk_sz = max(1, self.s.async_chunk_size)
+        chunks = [clean[i : i + chunk_sz] for i in range(0, n, chunk_sz)]
+        if self.calls + len(chunks) > self.s.max_calls_per_turn:
+            raise ImageError(
+                f"submitting {len(chunks)} chunk(s) would exceed this turn's {self.s.max_calls_per_turn} image-endpoint calls"
+            )
+        run_id = f"{self.run_prefix}-{self.calls + 1}"
+        job_ids: list[str] = []
+        queued_workflows = 0
+        for chunk in chunks:
+            self.calls += 1
+            try:
+                jid = self.endpoint.submit(
+                    {"action": "run_batch", "run_id": run_id, "jobs": chunk, "return_previews": False, "contact_sheet": False}
+                )
+            except ImageError as e:
+                if job_ids:
+                    raise ImageError(
+                        f"queued {len(job_ids)} of {len(chunks)} chunks ({queued_workflows} workflows) as {run_id}; "
+                        f"the rest failed: {e}"
+                    ) from None
+                raise
+            # Record and charge each accepted chunk immediately so a later failure never leaves it untracked.
+            job_ids.append(jid)
+            cn = len(chunk)
+            queued_workflows += cn
+            self.async_jobs.record_chunk(run_id, jid)
+            self.turn_jobs += cn
+            self.submitted_jobs += cn
+            today = self.ledger.add(cn, 0.0)
+        return {
+            "job_id": job_ids[0],
+            "job_ids": job_ids,
+            "run_id": run_id,
+            "count": queued_workflows,
+            "chunks": len(job_ids),
+            "status": "IN_QUEUE",
+            "jobs_left_today": max(0, self.s.max_jobs_per_day - today["jobs"]),
+        }
+
+    def _lookup_submitted(self, ref: Any, action_name: str) -> tuple[str, dict]:
+        if not isinstance(ref, str) or not 1 <= len(ref) <= 128 or not all(c.isalnum() or c in "-_" for c in ref):
+            raise ImageError(f"{action_name} needs a valid job_id or run_id (letters, digits, '-', '_')")
+        found = self.async_jobs.lookup(ref)
+        if found is None:
+            raise ImageError(f"unknown job {ref!r}: only jobs submitted through fuchikoma-image can be queried or cancelled")
+        return found
+
+    def _job_status(self, req: dict) -> dict:
+        if self.status_checks >= self.s.max_status_checks_per_turn:
+            raise ImageError(f"this turn already used its {self.s.max_status_checks_per_turn} job-status checks")
+        run_id, group = self._lookup_submitted(req.get("job_id"), "job_status")
+        self.status_checks += 1
+        ref = str(req["job_id"])
+        # Query all chunks when passed the run_id, or the specific chunk when passed a job_id.
+        targets = group["jobs"] if ref == run_id else [j for j in group["jobs"] if j["id"] == ref]
+        chunk_states = []
+        total_exec = 0
+        total_delay = 0
+        total_done = 0
+        any_partial = False
+        all_errors: list[dict] = []
+        all_skipped: list[str] = []
+        for entry in targets:
+            jid = entry["id"]
+            try:
+                data = self.endpoint.status(jid)
+            except JobNotFound:
+                raise ImageError(
+                    f"job {jid} not found or expired on Runpod; check its outputs with `fuchikoma-image ls --prefix {run_id}`"
+                ) from None
+            st = str(data.get("status") or "UNKNOWN")
+            ex = int(data.get("executionTime") or 0)
+            dl = int(data.get("delayTime") or 0)
+            total_exec += ex
+            total_delay += dl
+            out = data.get("output") if isinstance(data.get("output"), dict) else {}
+            if st in TERMINAL:
+                secs = self.async_jobs.record_terminal_gpu_seconds(run_id, jid, ex, dl, self.s.idle_seconds)
+                if secs > 0:
+                    self.turn_seconds += secs
+                    self.ledger.add(0, secs)
+            if out:
+                total_done += int(out.get("count") or 0)
+                if out.get("partial"):
+                    any_partial = True
+                all_errors.extend(out.get("errors") or [])
+                all_skipped.extend(out.get("skipped") or [])
+            chunk_states.append({"job_id": jid, "status": st})
+
+        chunk_counts: dict[str, int] = {}
+        for c in chunk_states:
+            chunk_counts[c["status"]] = chunk_counts.get(c["status"], 0) + 1
+        statuses = set(chunk_counts)
+        if statuses == {"IN_QUEUE"}:
+            overall = "IN_QUEUE"
+        elif statuses & {"IN_QUEUE", "IN_PROGRESS"}:
+            overall = "IN_PROGRESS"
+        elif statuses == {"COMPLETED"}:
+            overall = "COMPLETED"
+        elif statuses == {"CANCELLED"}:
+            overall = "CANCELLED"
+        elif statuses <= {"FAILED", "TIMED_OUT"}:
+            overall = "FAILED"
+        else:
+            overall = "PARTIAL"
+
+        reply: dict[str, Any] = {
+            "job_id": ref,
+            "run_id": run_id,
+            "status": overall,
+            "chunk_counts": dict(sorted(chunk_counts.items())),
+            "chunks": chunk_states,
+            "execution_ms": total_exec,
+            "delay_ms": total_delay,
+            "count": total_done,
+            "partial": any_partial or overall == "PARTIAL",
+            "errors": all_errors,
+            "skipped": all_skipped,
+        }
+        return reply
+
+    def _job_cancel(self, req: dict) -> dict:
+        run_id, group = self._lookup_submitted(req.get("job_id"), "job_cancel")
+        ref = str(req["job_id"])
+        targets = group["jobs"] if ref == run_id else [j for j in group["jobs"] if j["id"] == ref]
+        cancelled: list[str] = []
+        errors: list[dict[str, str]] = []
+        for entry in targets:
+            jid = entry["id"]
+            try:
+                self.endpoint.cancel(jid)
+                cancelled.append(jid)
+            except ImageError as e:
+                errors.append({"job_id": jid, "error": str(e)})
+        return {"run_id": run_id, "cancelled": cancelled, "errors": errors}
 
     def _browse_room(self, n: int) -> None:
         left = self.s.max_browse_images_per_turn - self.browse_images
@@ -490,16 +769,19 @@ class ImageBroker:
 
     def summary(self) -> str:
         """One line for the reply, or "" if no image action was taken this turn."""
-        if not self.calls and not self.browse_images:
+        if not self.calls and not self.browse_images and self.turn_seconds <= 0:
             return ""
         bits = []
-        if self.turn_jobs:
-            bits.append(f"{self.turn_jobs} workflow{'s' if self.turn_jobs != 1 else ''}")
+        sync_jobs = self.turn_jobs - self.submitted_jobs
+        if sync_jobs:
+            bits.append(f"{sync_jobs} workflow{'s' if sync_jobs != 1 else ''}")
+        if self.submitted_jobs:
+            bits.append(f"{self.submitted_jobs} queued async")
         if self.browse_images:
             bits.append(f"{self.browse_images} saved image{'s' if self.browse_images != 1 else ''}")
-        if self.calls:
+        if self.turn_seconds > 0:
             bits.append(f"image GPU ≈{self.turn_seconds:.0f} s{self.s.cost(self.turn_seconds)}")
-        else:
+        elif not self.calls:
             bits.append("local disk")
         return "🖼 " + ", ".join(bits)
 

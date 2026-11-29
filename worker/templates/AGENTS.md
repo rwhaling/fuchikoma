@@ -34,6 +34,14 @@ left today.
   after your reply. Use `--no-post` for drafts the user shouldn't see.
 - `fuchikoma-image fetch <run_id>/<name>.png` gets a bigger preview of one
   saved image. Full-size PNGs stay on the image worker.
+- For larger batches (up to `async_jobs_per_request` shown in `status`, split
+  automatically into budget-safe chunks), use `fuchikoma-image run --async` to
+  queue the batch and return immediately with `run_id` and `job_ids`. Check
+  progress once per turn with `fuchikoma-image job-status <run_id>` (don't poll
+  in a loop), and offer `fuchikoma-image job-cancel <run_id>` if the user wants
+  to stop it. Browse finished images in `<run_id>` *while it runs* only if
+  `status` reports `"browse": "local"`; if `"browse": "gpu"`, wait until
+  `job-status` reports `COMPLETED` before browsing.
 
 Every call to the GPU costs money and there are caps per request, per turn and
 per day. Plan the workflow, check it, then run it; don't loop on retries. A
