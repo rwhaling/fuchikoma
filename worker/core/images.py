@@ -319,12 +319,19 @@ class AsyncJobStore:
             data = {k: data[k] for k in keys}
         atomic_write_text(self.path, json.dumps(data))
 
-    def record_group(self, run_id: str, job_ids: list[str]) -> None:
+    def record_chunk(self, run_id: str, job_id: str) -> None:
+        """Append one accepted chunk immediately so a later failure never leaves it untracked."""
         data = self._load()
-        data[run_id] = {
+        group = data.get(run_id) or {
             "run_id": run_id,
-            "jobs": [{"id": jid, "recorded": False} for jid in job_ids],
+            "jobs": [],
+            "delay_recorded": False,
+            "idle_recorded": False,
+            "any_executed": False,
         }
+        if not any(j.get("id") == job_id for j in group["jobs"]):
+            group["jobs"].append({"id": job_id, "recorded": False})
+        data[run_id] = group
         self._save(data)
 
     def lookup(self, ref: str) -> tuple[str, dict] | None:
@@ -337,20 +344,40 @@ class AsyncJobStore:
                 return run_id, group
         return None
 
-    def mark_recorded(self, run_id: str, job_id: str) -> bool:
-        """Mark a chunk's GPU time as recorded; returns True if newly marked."""
+    def record_terminal_gpu_seconds(
+        self, run_id: str, job_id: str, execution_ms: int, delay_ms: int, idle_seconds: int
+    ) -> float:
+        """Record GPU seconds for a terminal chunk at most once and return the delta added.
+
+        Avoids 2-3x over-counting across chunks in one batch:
+        - skips chunks that never executed (execution_ms == 0, e.g. cancelled in queue);
+        - counts delay_ms only on the first chunk that actually executed (cold start);
+        - adds idle_seconds once per batch once every chunk in the group is recorded.
+        """
         data = self._load()
         group = data.get(run_id)
         if not group:
-            return False
-        changed = False
-        for j in group.get("jobs", []):
-            if j.get("id") == job_id and not j.get("recorded"):
-                j["recorded"] = True
-                changed = True
-        if changed:
-            self._save(data)
-        return changed
+            return 0.0
+        target = next((j for j in group.get("jobs", []) if j.get("id") == job_id), None)
+        if target is None or target.get("recorded"):
+            return 0.0
+        target["recorded"] = True
+        secs = 0.0
+        if execution_ms > 0:
+            secs += execution_ms / 1000.0
+            group["any_executed"] = True
+            if not group.get("delay_recorded"):
+                secs += delay_ms / 1000.0
+                group["delay_recorded"] = True
+        if (
+            group.get("any_executed")
+            and not group.get("idle_recorded")
+            and all(j.get("recorded") for j in group.get("jobs", []))
+        ):
+            secs += float(idle_seconds)
+            group["idle_recorded"] = True
+        self._save(data)
+        return secs
 
 
 # --- broker ----------------------------------------------------------------------
@@ -514,22 +541,33 @@ class ImageBroker:
             )
         run_id = f"{self.run_prefix}-{self.calls + 1}"
         job_ids: list[str] = []
+        queued_workflows = 0
         for chunk in chunks:
             self.calls += 1
-            job_ids.append(
-                self.endpoint.submit(
+            try:
+                jid = self.endpoint.submit(
                     {"action": "run_batch", "run_id": run_id, "jobs": chunk, "return_previews": False, "contact_sheet": False}
                 )
-            )
-        self.async_jobs.record_group(run_id, job_ids)
-        self.turn_jobs += n
-        self.submitted_jobs += n
-        today = self.ledger.add(n, 0.0)
+            except ImageError as e:
+                if job_ids:
+                    raise ImageError(
+                        f"queued {len(job_ids)} of {len(chunks)} chunks ({queued_workflows} workflows) as {run_id}; "
+                        f"the rest failed: {e}"
+                    ) from None
+                raise
+            # Record and charge each accepted chunk immediately so a later failure never leaves it untracked.
+            job_ids.append(jid)
+            cn = len(chunk)
+            queued_workflows += cn
+            self.async_jobs.record_chunk(run_id, jid)
+            self.turn_jobs += cn
+            self.submitted_jobs += cn
+            today = self.ledger.add(cn, 0.0)
         return {
             "job_id": job_ids[0],
             "job_ids": job_ids,
             "run_id": run_id,
-            "count": n,
+            "count": queued_workflows,
             "chunks": len(job_ids),
             "status": "IN_QUEUE",
             "jobs_left_today": max(0, self.s.max_jobs_per_day - today["jobs"]),
@@ -572,10 +610,11 @@ class ImageBroker:
             total_exec += ex
             total_delay += dl
             out = data.get("output") if isinstance(data.get("output"), dict) else {}
-            if st in TERMINAL and self.async_jobs.mark_recorded(run_id, jid):
-                secs = (ex + dl) / 1000 + self.s.idle_seconds
-                self.turn_seconds += secs
-                self.ledger.add(0, secs)
+            if st in TERMINAL:
+                secs = self.async_jobs.record_terminal_gpu_seconds(run_id, jid, ex, dl, self.s.idle_seconds)
+                if secs > 0:
+                    self.turn_seconds += secs
+                    self.ledger.add(0, secs)
             if out:
                 total_done += int(out.get("count") or 0)
                 if out.get("partial"):
@@ -584,29 +623,33 @@ class ImageBroker:
                 all_skipped.extend(out.get("skipped") or [])
             chunk_states.append({"job_id": jid, "status": st})
 
-        statuses = {c["status"] for c in chunk_states}
-        if statuses <= {"COMPLETED"}:
-            overall = "COMPLETED"
-        elif "FAILED" in statuses or "TIMED_OUT" in statuses:
-            overall = "FAILED" if not (statuses & {"IN_QUEUE", "IN_PROGRESS"}) else "IN_PROGRESS"
-        elif "IN_PROGRESS" in statuses:
-            overall = "IN_PROGRESS"
-        elif "IN_QUEUE" in statuses:
+        chunk_counts: dict[str, int] = {}
+        for c in chunk_states:
+            chunk_counts[c["status"]] = chunk_counts.get(c["status"], 0) + 1
+        statuses = set(chunk_counts)
+        if statuses == {"IN_QUEUE"}:
             overall = "IN_QUEUE"
-        elif statuses <= {"CANCELLED"}:
+        elif statuses & {"IN_QUEUE", "IN_PROGRESS"}:
+            overall = "IN_PROGRESS"
+        elif statuses == {"COMPLETED"}:
+            overall = "COMPLETED"
+        elif statuses == {"CANCELLED"}:
             overall = "CANCELLED"
+        elif statuses <= {"FAILED", "TIMED_OUT"}:
+            overall = "FAILED"
         else:
-            overall = next(iter(statuses))
+            overall = "PARTIAL"
 
         reply: dict[str, Any] = {
             "job_id": ref,
             "run_id": run_id,
             "status": overall,
+            "chunk_counts": dict(sorted(chunk_counts.items())),
             "chunks": chunk_states,
             "execution_ms": total_exec,
             "delay_ms": total_delay,
             "count": total_done,
-            "partial": any_partial,
+            "partial": any_partial or overall == "PARTIAL",
             "errors": all_errors,
             "skipped": all_skipped,
         }

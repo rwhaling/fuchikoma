@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.images import ImageBroker, ImageSettings, JobNotFound, RunpodEndpoint, UsageLedger
+from core.images import ImageBroker, ImageError, ImageSettings, JobNotFound, RunpodEndpoint, UsageLedger
 
 FLOW = {"1": {"class_type": "SaveImage", "inputs": {}}}
 
@@ -119,14 +119,14 @@ def test_job_status_checks_ownership_caps_404_and_records_gpu_time_once(tmp_path
     assert st1["ok"] is True
     assert st1["status"] == "COMPLETED"
     assert st1["count"] == 10
-    # GPU time recorded: (60+2+30) + (20+1+30) = 143.0 s
-    assert broker.ledger.get()["gpu_seconds"] == 143.0
-    assert "image GPU ≈143 s" in broker.summary()
+    # GPU time recorded: chunk1 (60+2) + chunk2 (20, no queue delay) + 1x batch idle (30) = 112.0 s
+    assert broker.ledger.get()["gpu_seconds"] == 112.0
+    assert "image GPU ≈112 s" in broker.summary()
 
     # Polling a second time does NOT double-count GPU seconds
     st2 = broker.handle({"action": "job_status", "job_id": run_id})
     assert st2["ok"] is True
-    assert broker.ledger.get()["gpu_seconds"] == 143.0
+    assert broker.ledger.get()["gpu_seconds"] == 112.0
 
     # Expired job (404) gives a helpful hint pointing to ls --prefix <run_id>
     ep.raise_404.add(j1)
@@ -184,3 +184,63 @@ def test_runpod_endpoint_submit_status_404_and_cancel_http():
     with pytest.raises(JobNotFound):
         ep.status("rp-404")
     assert ep.cancel("rp-123")["status"] == "CANCELLED"
+
+
+def test_failed_second_chunk_keeps_first_chunk_tracked_charged_and_cancellable(tmp_path: Path):
+    broker, ep = _broker(tmp_path)
+    orig_submit = ep.submit
+
+    def flaky_submit(job_input: dict) -> str:
+        if len(ep.submitted) == 1:
+            raise ImageError("the image endpoint returned HTTP 500")
+        return orig_submit(job_input)
+
+    ep.submit = flaky_submit  # type: ignore[method-assign]
+    reply = broker.handle({"action": "submit", "jobs": [{"id": f"j{i}", "workflow": FLOW} for i in range(20)]})
+    assert reply["ok"] is False
+    assert "queued 1 of 3 chunks (8 workflows) as fk-test-1" in reply["error"]
+    assert "HTTP 500" in reply["error"]
+    # First chunk IS charged to the daily ledger, tracked in AsyncJobStore, and cancellable!
+    assert broker.ledger.get()["jobs"] == 8
+    assert broker.turn_jobs == 8
+    cancel = broker.handle({"action": "job_cancel", "job_id": "fk-test-1"})
+    assert cancel["ok"] is True
+    assert cancel["cancelled"] == ["job-async-1"]
+
+
+def test_mixed_outcomes_report_partial_and_accurate_gpu_time(tmp_path: Path):
+    """Regression test for:
+    - deterministic PARTIAL status on (COMPLETED, COMPLETED, CANCELLED)
+    - accurate 3-chunk GPU-time accounting (~460 s, not ~1,150 s).
+    """
+    broker, ep = _broker(tmp_path, idle_seconds=30)
+    sub = broker.handle({"action": "submit", "jobs": [{"id": f"j{i}", "workflow": FLOW} for i in range(20)]})
+    run_id = sub["run_id"]
+    j1, j2, j3 = sub["job_ids"]
+
+    ep.statuses[j1] = {
+        "status": "COMPLETED",
+        "executionTime": 200_000,
+        "delayTime": 30_000,
+        "output": {"status": "ok", "run_id": run_id, "count": 8, "partial": False, "errors": [], "skipped": []},
+    }
+    ep.statuses[j2] = {
+        "status": "COMPLETED",
+        "executionTime": 200_000,
+        "delayTime": 230_000,  # queue wait behind chunk 1 — must NOT be double-counted
+        "output": {"status": "ok", "run_id": run_id, "count": 8, "partial": False, "errors": [], "skipped": []},
+    }
+    ep.statuses[j3] = {
+        "status": "CANCELLED",
+        "executionTime": 0,  # cancelled before running — must contribute 0 s
+        "delayTime": 400_000,
+    }
+
+    st = broker.handle({"action": "job_status", "job_id": run_id})
+    assert st["ok"] is True
+    assert st["status"] == "PARTIAL"
+    assert st["partial"] is True
+    assert st["chunk_counts"] == {"CANCELLED": 1, "COMPLETED": 2}
+    # 200s (c1 exec) + 30s (c1 cold delay) + 200s (c2 exec) + 0s (c3 cancelled) + 30s (1x idle) = 460.0s
+    assert broker.ledger.get()["gpu_seconds"] == 460.0
+
