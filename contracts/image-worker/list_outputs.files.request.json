@@ -1,0 +1,9 @@
+{
+  "input": {
+    "action": "list_outputs",
+    "prefix": "run-",
+    "glob": "*_v2.png",
+    "offset": 0,
+    "limit": 2
+  }
+}

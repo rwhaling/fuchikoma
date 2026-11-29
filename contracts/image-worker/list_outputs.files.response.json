@@ -1,0 +1,19 @@
+{
+  "status": "ok",
+  "mode": "files",
+  "total": 3,
+  "offset": 0,
+  "limit": 2,
+  "files": [
+    {
+      "path": "run-a/img_01_v2.png",
+      "bytes": 1420311,
+      "mtime": 1795800000
+    },
+    {
+      "path": "run-a/img_02_v2.png",
+      "bytes": 1398770,
+      "mtime": 1795800000
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "input": {
+    "action": "fetch_batch",
+    "files": [
+      "run-a/img_01_v2.png",
+      "run-a/img_02_v2.png",
+      "run-a/missing.png"
+    ],
+    "max_side": 1280
+  }
+}

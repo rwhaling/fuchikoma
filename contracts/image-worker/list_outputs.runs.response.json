@@ -1,0 +1,19 @@
+{
+  "status": "ok",
+  "mode": "runs",
+  "total": 2,
+  "offset": 0,
+  "limit": 50,
+  "runs": [
+    {
+      "name": "run-b",
+      "count": 2,
+      "mtime": 1795887600
+    },
+    {
+      "name": "run-a",
+      "count": 3,
+      "mtime": 1795800000
+    }
+  ]
+}
