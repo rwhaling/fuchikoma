@@ -570,7 +570,12 @@ def _local_encode_jpeg(outputs_dir: Path, rel: str, max_side: int, *, run_as: st
     if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
         raise ImageError(f"image not found: {rel}")
     cmd = [sys.executable, str(ENCODE_HELPER), str(path), str(max_side)]
-    if run_as and os.geteuid() == 0:
+    if os.geteuid() == 0:
+        if not run_as:
+            # PI_RUN_AS is empty (local dev): there is no unprivileged user to
+            # drop to, and decoding untrusted images as root is what the
+            # subprocess exists to avoid.
+            raise ImageError("refusing to decode images as root; set PI_RUN_AS to an unprivileged user")
         cmd = ["/usr/sbin/runuser", "-u", run_as, "--", *cmd]
     # Strict allow-list environment: no handler secrets reach the decoder.
     clean_env = {"PATH": "/usr/bin:/bin"}

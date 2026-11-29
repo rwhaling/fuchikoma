@@ -29,6 +29,20 @@ class ExplodingEndpoint:
         raise AssertionError(f"GPU endpoint should not be called for local browse: {job_input}")
 
 
+@pytest.fixture(autouse=True)
+def _decode_as_current_user(monkeypatch):
+    """These tests use decode_as=None: decode directly as the current user, as
+    on CI (an unprivileged runner). Run as root (e.g. in a container), the
+    decoder now refuses to decode without a user to drop to, so present the
+    process as unprivileged here. The real runuser path needs a `pi` user with
+    Pillow installed, which only the worker image has; the refusal itself is
+    tested in test_root_without_an_unprivileged_user_refuses_to_decode."""
+    from core import images
+
+    if os.geteuid() == 0:
+        monkeypatch.setattr(images.os, "geteuid", lambda: 1000)
+
+
 def _make_png(path: Path, size=(64, 48), color=(40, 120, 200)) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", size, color).save(path, format="PNG")
@@ -262,3 +276,38 @@ def test_local_browse_matches_contract_shapes(tmp_path: Path):
     })
     _assert_same_shape(batch_resp, batch_ex)
     assert ep.calls == 0
+
+
+def test_decoder_refuses_images_over_64_megapixels(tmp_path: Path):
+    """Pillow only raises above 2x MAX_IMAGE_PIXELS; the decoder turns the
+    1x-2x warning into an error, so ~66 MP is refused, not decoded."""
+    out = tmp_path / "outputs"
+    (out / "run-a").mkdir(parents=True)
+    Image.new("L", (8100, 8100)).save(out / "run-a" / "big.png")  # 65.6 MP, under Pillow's 128 MP hard limit
+    _make_png(out / "run-a" / "ok.png", size=(7000, 9000))  # 63 MP: allowed
+    broker, ep = _broker(tmp_path, out)
+    reply = broker.handle({"action": "fetch_batch", "files": ["run-a/big.png", "run-a/ok.png"], "max_side": 256})
+    assert reply["ok"] is True and reply["count"] == 1
+    assert [i["file"] for i in reply["images"]] == ["run-a/ok.png"]
+    assert reply["errors"][0]["file"] == "run-a/big.png"
+    assert "DecompressionBomb" in reply["errors"][0]["error"]
+    assert ep.calls == 0
+
+
+def test_root_without_an_unprivileged_user_refuses_to_decode(tmp_path: Path, monkeypatch):
+    import subprocess
+
+    from core import images
+
+    out = tmp_path / "outputs"
+    _make_png(out / "run-a" / "ok.png")
+    monkeypatch.setattr(images.os, "geteuid", lambda: 0)
+
+    def no_subprocess(*a, **k):
+        raise AssertionError("must not start a decoder as root")
+
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
+    broker, _ = _broker(tmp_path, out)  # _broker uses decode_as=None
+    reply = broker.handle({"action": "fetch", "file": "run-a/ok.png"})
+    assert reply["ok"] is False and "refusing to decode images as root" in reply["error"]
+    assert broker.to_post == []

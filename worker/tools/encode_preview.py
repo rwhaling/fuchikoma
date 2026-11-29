@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import resource
 import sys
+import warnings
 
 # 64 MP ceiling (well below Pillow's default ~179 MP decompression-bomb limit).
 MAX_IMAGE_PIXELS = 64_000_000
@@ -44,6 +45,9 @@ def main(argv: list[str]) -> int:
     from PIL import Image
 
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    # Pillow only *raises* above 2x MAX_IMAGE_PIXELS and merely warns between
+    # 1x and 2x; make the warning an error so the 64 MP ceiling is real.
+    warnings.simplefilter("error", Image.DecompressionBombWarning)
     with Image.open(path) as img:
         if img.mode != "RGB":
             img = img.convert("RGB")
