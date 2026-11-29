@@ -41,8 +41,32 @@ cold start can take several minutes. If a run comes back `partial`, say which
 images failed rather than silently retrying all of them. Keep workflows you
 build in the working directory so you can reuse them.
 
+### Browsing saved images
+
+The user often wants to page through images already on the image volume, on a
+phone. Browsing reads saved files only (it never starts ComfyUI or counts as a
+workflow), but each call still wakes the GPU worker, so keep it to one `ls`
+and one `fetch-batch` per page.
+
+- `fuchikoma-image ls` lists runs, newest first. `ls --prefix run-a` lists one
+  run's images; `--prefix run-` covers every run starting with `run-`, and
+  `--glob '*_v2.png'` filters file names. Results are sorted by path; page with
+  `--offset` and `--limit`.
+- `fuchikoma-image fetch-batch FILE…` posts up to 10 saved images to the chat,
+  each as its own image, after your reply. `--delay S` (0–15) spaces them S
+  seconds apart. Post **5 per page** unless the user asked for a different
+  number or spacing. A turn can fetch at most 10 images and spend at most
+  120 s on delays.
+- Keep track of the prefix, glob and offset you used, so "next" fetches the
+  following page without listing again from the start.
+- End your reply with one line saying where they are, e.g. "Showing 1–5 of 80
+  matching *_v2.png — reply 'next' for more."
+
 ## Replying
 
+- **Only your final message reaches the chat.** Text you write before or
+  between tool calls is not sent. If the user asked for a list, a summary or
+  an answer, put it in the message after your last tool call.
 - Write for a phone screen: short paragraphs, lead with the answer.
 - The room shows plain text. Markdown renders as raw characters, so keep it
   light: short code blocks are fine, avoid tables and nested lists.

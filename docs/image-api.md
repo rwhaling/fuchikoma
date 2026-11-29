@@ -27,11 +27,20 @@ Pi runs `fuchikoma-image` (installed in the chat image as
 | `models` | yes | Models on the image volume (`list_models`) |
 | `run FLOW.json [...] [--no-post]` | yes | Runs ComfyUI API-format workflows (`run_batch`) |
 | `fetch RUN_ID/NAME.png [--max-side N] [--no-post]` | yes | A bigger JPEG preview of one saved image (`fetch_image`) |
+| `ls [--prefix P] [--glob G] [--offset N] [--limit N]` | yes | Saved runs (newest first), or saved images under `P` whose names match `G`, sorted by path (`list_outputs`) |
+| `fetch-batch [--delay S] [--max-side N] [--no-post] FILE...` | yes | Up to 10 saved images, posted one by one, `S` seconds apart (`fetch_batch`) |
+
+`ls`, `fetch` and `fetch-batch` only read saved outputs. They never start
+ComfyUI, so a turn spends seconds on the GPU worker, not minutes. Each still
+counts as a GPU call.
 
 A `FLOW.json` holds one workflow in ComfyUI's API format (nodes keyed by id,
 each with `class_type` and `inputs`), or `{"jobs": [{"id": ..., "workflow": {...}}]}`.
-Results are saved under `./images/<run_id>/` in Pi's working directory, and
-posted to the room after Pi's reply unless `--no-post` is given.
+Results are saved under `./images/<run_id>/` (`fetch-batch`:
+`./images/browse/<run>/`) in Pi's working directory, and posted to the room
+after Pi's reply unless `--no-post` is given. Each image is its own `m.image`;
+`fetch-batch --delay S` waits `S` seconds between them. The wait happens in
+the chat worker after the GPU job has finished.
 
 **Wire format.** The command connects to the Unix socket named in
 `$FUCHIKOMA_IMAGE_SOCKET`, writes one line of JSON, and reads one line back.
@@ -42,6 +51,8 @@ posted to the room after Pi's reply unless `--no-post` is given.
 {"action": "models"}
 {"action": "run", "jobs": [{"id": "cat", "workflow": {...}}], "post": true}
 {"action": "fetch", "file": "fk-20261129T040500-1/cat.png", "max_side": 1600, "post": true}
+{"action": "list", "prefix": "run-", "glob": "*_v2.png", "offset": 0, "limit": 50}
+{"action": "fetch_batch", "files": ["run-a/img_01_v2.png"], "max_side": 1280, "delay": 5, "post": true}
 
 // every reply
 {"ok": true, ...}            // action-specific fields, below
@@ -61,8 +72,9 @@ A successful `run` reply carries:
 - **Who can connect.** Only the `pi` user (checked with `SO_PEERCRED`). The
   socket lives in a fresh root:pi `0750` directory that exists only for the
   current Pi turn.
-- **Which actions.** Only the four above. `download_model`, raw full-size
-  images and `inspect` are never reachable.
+- **Which actions.** Only `status`, `models`, `run`, `fetch`, `list` and
+  `fetch_batch`. `download_model`, raw full-size images and `inspect` are
+  never reachable.
 - **Caps**, set in the endpoint env:
 
   | Setting | Default | What it limits |
@@ -71,10 +83,14 @@ A successful `run` reply carries:
   | `IMAGE_MAX_JOBS_PER_TURN` | 8 | workflows in one Pi turn |
   | `IMAGE_MAX_JOBS_PER_DAY` | 40 | workflows per UTC day, counted in root-only `matrix/image_usage.json` |
   | `IMAGE_MAX_CALLS_PER_TURN` | 6 | GPU calls of any kind in one Pi turn |
+  | `IMAGE_MAX_BROWSE_IMAGES_PER_TURN` | 10 | saved images fetched in one turn (`fetch` + `fetch_batch`); these don't count toward the daily workflow cap |
+  | `IMAGE_MAX_DRIP_SECONDS` | 120 | total `--delay` time spent posting in one turn, so pacing can't run the chat job into its timeout |
 
 - **Request size.** At most 512 KiB per workflow and 4 MiB per request.
-  `fetch` paths must be relative, without `..`, and `max_side` must be
-  64–2048.
+  Paths for `fetch`, `fetch_batch` and `list --prefix` must be relative,
+  without `..`. `fetch` takes `max_side` 64–2048; `fetch_batch` takes up to 10
+  files, `max_side` 256–2048 and `delay` 0–15 s; `list` takes `limit` 1–200,
+  and its glob matches file names only.
 
 **Cost reporting.** After a turn that used the GPU, the reply ends with a line like
 `🖼 2 workflows, image GPU ≈95 s (≈$0.02)`. GPU seconds are Runpod's
@@ -99,6 +115,8 @@ Job input (`{"input": ...}`) and the `output` of a completed job:
 | `list_models` | `{"action": "list_models"}` | `status`, `models: {folder: [{name, size_mb}]}`, `disk` |
 | `run_batch` | `action`, `run_id`, `jobs: [{id, workflow}]`, `return_previews: true`, `contact_sheet: true` | `status`, `run_id`, `output_dir`, `count`, `results: [{id, files, seconds}]`, `disk`, `contact_sheet_file`, `contact_sheet_b64`, `previews: [{id, file, mime, data_b64}]`; plus `partial`, `errors: [{id, error, timed_out}]`, `skipped: [id]` when not everything ran |
 | `fetch_image` | `action`, `file`, `max_side` (the broker never sends `raw`) | `status`, `file`, `mime`, `bytes`, `data_b64` (JPEG) |
+| `list_outputs` | `action`, `prefix`, `glob`, `offset`, `limit` | `status`, `mode` (`runs` without prefix/glob, else `files`), `total`, `offset`, `limit`, and `runs: [{name, count, mtime}]` (newest first) or `files: [{path, bytes, mtime}]` (by path). Image files only; `contact_sheet.jpg` is left out |
+| `fetch_batch` | `action`, `files` (1–10), `max_side` | `status`, `count`, `partial`, `images: [{file, mime, data_b64}]` (JPEG, quality 85), `errors: [{file, error}]` for missing or unreadable files, `skipped: [file]` once the images would pass 7 MiB of base64 |
 | any, on error | | `{"status": "error", "error": "Type: message"}` (the Runpod job still shows COMPLETED) |
 
 Full-size PNGs stay on the image volume under `outputs/<run_id>/`. Only

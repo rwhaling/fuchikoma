@@ -110,6 +110,7 @@ them as `{{ RUNPOD_SECRET_<name> }}`.
 | `IMAGE_ENDPOINT_ID` | for images | The image-worker endpoint. Images are off unless this and `IMAGE_RUNPOD_KEY` are set |
 | `IMAGE_RUNPOD_KEY` | for images (secret) | A scoped Runpod key for the image endpoint only; held by the handler, never by Pi |
 | `IMAGE_MAX_JOBS_PER_REQUEST`, `_PER_TURN`, `_PER_DAY`, `IMAGE_MAX_CALLS_PER_TURN` | no | Caps; defaults 4, 8, 40 workflows and 6 GPU calls per turn |
+| `IMAGE_MAX_BROWSE_IMAGES_PER_TURN`, `IMAGE_MAX_DRIP_SECONDS` | no | Browsing saved images: default 10 images and 120 s of paced posting per turn |
 | `IMAGE_GPU_PRICE_PER_HOUR` | no | The image GPU's $/hour, so replies and `!status` show a cost estimate |
 | `IMAGE_IDLE_SECONDS`, `IMAGE_JOB_TIMEOUT_SECONDS` | no | Default 30 (match the image endpoint's idle timeout) and 900 (cancel a job after this) |
 
@@ -245,6 +246,10 @@ Details: [docs/image-api.md](docs/image-api.md).
 4. 💲 **Check.** Send `!status`; it should show `images: on, today 0/40
    workflows`. Then ask Pi for an image. The first one includes a GPU cold
    start of a few minutes.
+
+Pi can also page through images already on the image volume ("show me 5
+images matching `*_v2.png`", then "next, 5 seconds apart"). It posts them one
+by one, without starting ComfyUI.
 
 To turn images off again, unset `IMAGE_ENDPOINT_ID`.
 
