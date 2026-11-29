@@ -24,6 +24,8 @@ example payloads in contracts/image-worker/.
 from __future__ import annotations
 
 import base64
+import fnmatch
+import io
 import json
 import os
 import shutil
@@ -38,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
+from PIL import Image
 
 from .state import atomic_write_text, read_text
 
@@ -48,6 +51,8 @@ TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_FETCH_SIDE = 2048
 MAX_FETCH_BATCH = 10  # matches the image worker's MAX_FETCH_BATCH
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+SKIP_NAMES = ("contact_sheet.jpg",)
 MAX_POST_DELAY = 15.0
 MAX_LIST_LIMIT = 200
 
@@ -81,6 +86,7 @@ class ImageSettings:
     max_workflow_bytes: int = 512 * 1024
     max_browse_images_per_turn: int = 10
     max_drip_seconds: int = 120
+    outputs_dir: Path | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str]) -> "ImageSettings | None":
@@ -90,6 +96,7 @@ class ImageSettings:
         if not endpoint or not key:
             return None
         price = env.get("IMAGE_GPU_PRICE_PER_HOUR", "").strip()
+        outputs_raw = env.get("IMAGE_OUTPUTS_DIR", "").strip()
         return cls(
             endpoint_id=endpoint,
             api_key=key,
@@ -102,6 +109,7 @@ class ImageSettings:
             job_timeout=float(_int(env, "IMAGE_JOB_TIMEOUT_SECONDS", 900)),
             max_browse_images_per_turn=_int(env, "IMAGE_MAX_BROWSE_IMAGES_PER_TURN", 10),
             max_drip_seconds=_int(env, "IMAGE_MAX_DRIP_SECONDS", 120),
+            outputs_dir=Path(outputs_raw) if outputs_raw else None,
         )
 
     def cost(self, seconds: float) -> str:
@@ -384,8 +392,12 @@ class ImageBroker:
             raise ImageError(f"max_side must be an integer from 64 to {MAX_FETCH_SIDE}")
         self._browse_room(1)
         # Always a JPEG preview: full-size PNGs stay on the image volume.
-        out = self._gpu({"action": "fetch_image", "file": file, "max_side": max_side})
-        image = PendingImage(Path(file).stem + ".jpg", out.get("mime", "image/jpeg"), _b64(out.get("data_b64")))
+        if self.s.outputs_dir is not None:
+            data = _local_encode_jpeg(self.s.outputs_dir, file, max_side)
+            image = PendingImage(Path(file).stem + ".jpg", "image/jpeg", data)
+        else:
+            out = self._gpu({"action": "fetch_image", "file": file, "max_side": max_side})
+            image = PendingImage(Path(file).stem + ".jpg", out.get("mime", "image/jpeg"), _b64(out.get("data_b64")))
         self.browse_images += 1
         if req.get("post", True):
             self.to_post.append(image)
@@ -404,6 +416,8 @@ class ImageBroker:
             raise ImageError("offset must be an integer >= 0")
         if not _plain_int(limit) or not 1 <= limit <= MAX_LIST_LIMIT:
             raise ImageError(f"limit must be an integer from 1 to {MAX_LIST_LIMIT}")
+        if self.s.outputs_dir is not None:
+            return _local_list_outputs(self.s.outputs_dir, prefix, glob, offset, limit)
         out = self._gpu({"action": "list_outputs", "prefix": prefix, "glob": glob, "offset": offset, "limit": limit})
         reply = {k: out.get(k) for k in ("mode", "total", "offset", "limit")}
         reply["runs" if out.get("mode") == "runs" else "files"] = out.get("runs" if out.get("mode") == "runs" else "files", [])
@@ -431,12 +445,20 @@ class ImageBroker:
                 f"{self.s.max_drip_seconds} s posting budget ({self.drip_seconds:g} s used); use fewer images or a shorter delay"
             )
 
-        out = self._gpu({"action": "fetch_batch", "files": files, "max_side": max_side})
-        sources = [str(i.get("file", "image")) for i in out.get("images") or []]
-        images = [
-            PendingImage(Path(src).stem + ".jpg", i.get("mime", "image/jpeg"), _b64(i.get("data_b64")))
-            for src, i in zip(sources, out.get("images") or [])
-        ]
+        if self.s.outputs_dir is not None:
+            images, sources, errors = _local_fetch_batch(self.s.outputs_dir, files, max_side)
+            partial = bool(errors)
+            skipped: list[str] = []
+        else:
+            out = self._gpu({"action": "fetch_batch", "files": files, "max_side": max_side})
+            sources = [str(i.get("file", "image")) for i in out.get("images") or []]
+            images = [
+                PendingImage(Path(src).stem + ".jpg", i.get("mime", "image/jpeg"), _b64(i.get("data_b64")))
+                for src, i in zip(sources, out.get("images") or [])
+            ]
+            partial = bool(out.get("partial", False))
+            errors = out.get("errors", [])
+            skipped = out.get("skipped", [])
         self.browse_images += len(images)
         if post:
             for image in images:
@@ -445,25 +467,106 @@ class ImageBroker:
                 self.to_post.append(image)
         return {
             "count": len(images),
-            "partial": bool(out.get("partial", False)),
-            "errors": out.get("errors", []),
-            "skipped": out.get("skipped", []),
+            "partial": partial,
+            "errors": errors,
+            "skipped": skipped,
             "images": [{**_wire(i), "file": src} for i, src in zip(images, sources)],
             "posted": post and bool(images),
             "delay": delay if post else 0,
         }
 
     def summary(self) -> str:
-        """One line for the reply, or "" if no GPU call was made this turn."""
-        if not self.calls:
+        """One line for the reply, or "" if no image action was taken this turn."""
+        if not self.calls and not self.browse_images:
             return ""
         bits = []
         if self.turn_jobs:
             bits.append(f"{self.turn_jobs} workflow{'s' if self.turn_jobs != 1 else ''}")
         if self.browse_images:
             bits.append(f"{self.browse_images} saved image{'s' if self.browse_images != 1 else ''}")
-        bits.append(f"image GPU ≈{self.turn_seconds:.0f} s{self.s.cost(self.turn_seconds)}")
+        if self.calls:
+            bits.append(f"image GPU ≈{self.turn_seconds:.0f} s{self.s.cost(self.turn_seconds)}")
+        else:
+            bits.append("local disk")
         return "🖼 " + ", ".join(bits)
+
+
+def _is_output_image(p: Path) -> bool:
+    return p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith(".") and p.name not in SKIP_NAMES
+
+
+def _safe_local_path(outputs_dir: Path, rel: str) -> Path:
+    root = outputs_dir.resolve()
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise ImageError(f"path escapes outputs directory: {rel!r}") from None
+    return target
+
+
+def _local_list_outputs(outputs_dir: Path, prefix: str, pattern: str, offset: int, limit: int) -> dict:
+    run_dirs = sorted(d for d in outputs_dir.iterdir() if d.is_dir() and not d.name.startswith(".")) if outputs_dir.is_dir() else []
+    if not prefix and not pattern:
+        runs = [
+            {
+                "name": d.name,
+                "count": sum(1 for p in d.iterdir() if _is_output_image(p)),
+                "mtime": int(d.stat().st_mtime),
+            }
+            for d in run_dirs
+        ]
+        runs.sort(key=lambda r: (-r["mtime"], r["name"]))
+        return {"mode": "runs", "total": len(runs), "offset": offset, "limit": limit, "runs": runs[offset : offset + limit]}
+
+    run_part = prefix.split("/", 1)[0]
+    if "/" in prefix:
+        run_dirs = [d for d in run_dirs if d.name == run_part]
+    else:
+        run_dirs = [d for d in run_dirs if d.name.startswith(run_part)]
+    files = []
+    for d in run_dirs:
+        for p in d.iterdir():
+            rel = f"{d.name}/{p.name}"
+            if not _is_output_image(p) or not rel.startswith(prefix):
+                continue
+            if pattern and not fnmatch.fnmatchcase(p.name, pattern):
+                continue
+            st = p.stat()
+            files.append({"path": rel, "bytes": st.st_size, "mtime": int(st.st_mtime)})
+    files.sort(key=lambda f: f["path"])
+    return {"mode": "files", "total": len(files), "offset": offset, "limit": limit, "files": files[offset : offset + limit]}
+
+
+def _local_encode_jpeg(outputs_dir: Path, rel: str, max_side: int) -> bytes:
+    path = _safe_local_path(outputs_dir, rel)
+    if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
+        raise ImageError(f"image not found: {rel}")
+    try:
+        with Image.open(path) as img:
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            return buf.getvalue()
+    except Exception as e:
+        raise ImageError(f"could not read image {rel}: {type(e).__name__}") from None
+
+
+def _local_fetch_batch(outputs_dir: Path, files: list[str], max_side: int) -> tuple[list[PendingImage], list[str], list[dict[str, str]]]:
+    images: list[PendingImage] = []
+    sources: list[str] = []
+    errors: list[dict[str, str]] = []
+    for rel in files:
+        try:
+            data = _local_encode_jpeg(outputs_dir, rel, max_side)
+        except ImageError as e:
+            errors.append({"file": rel, "error": str(e)})
+            continue
+        images.append(PendingImage(Path(rel).stem + ".jpg", "image/jpeg", data))
+        sources.append(rel)
+    return images, sources, errors
 
 
 def _plain_int(value: Any) -> bool:

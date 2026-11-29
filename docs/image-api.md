@@ -123,6 +123,15 @@ Full-size PNGs stay on the image volume under `outputs/<run_id>/`. Only
 JPEG previews travel back, inside the job result, which Runpod keeps for a
 while after the job ends.
 
+### Shared-volume local browsing (`IMAGE_OUTPUTS_DIR`)
+
+When the chat worker and image worker mount the same network volume, set
+`IMAGE_OUTPUTS_DIR=/runpod-volume/outputs` on the chat worker. `list`,
+`fetch`, and `fetch_batch` then read and JPEG-encode directly from local
+disk on the CPU worker (zero GPU calls), while keeping the same CLI, caps,
+path checks, and paced posting. `run` and `models` still call the GPU
+endpoint.
+
 ## Adding another backend
 
 The broker only needs `run(job_input) -> output` for the three actions above.
