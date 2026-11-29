@@ -1,0 +1,21 @@
+{
+  "input": {
+    "action": "run_batch",
+    "run_id": "fk-example-1",
+    "return_previews": true,
+    "contact_sheet": true,
+    "jobs": [
+      {
+        "id": "cat",
+        "workflow": {
+          "9": {
+            "class_type": "SaveImage",
+            "inputs": {
+              "filename_prefix": "cat"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "status": "ok",
+  "models": {
+    "checkpoints": [
+      {
+        "name": "example-model.safetensors",
+        "size_mb": 6617.6
+      }
+    ],
+    "diffusion_models": [],
+    "text_encoders": [],
+    "vae": [],
+    "loras": [
+      {
+        "name": "example-lora.safetensors",
+        "size_mb": 151.1
+      }
+    ],
+    "controlnet": [],
+    "embeddings": [],
+    "upscale_models": []
+  },
+  "disk": {
+    "total_gb": 50.0,
+    "used_gb": 20.5,
+    "free_gb": 29.5
+  }
+}

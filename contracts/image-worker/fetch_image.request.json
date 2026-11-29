@@ -1,0 +1,7 @@
+{
+  "input": {
+    "action": "fetch_image",
+    "file": "fk-example-1/cat.png",
+    "max_side": 1600
+  }
+}
