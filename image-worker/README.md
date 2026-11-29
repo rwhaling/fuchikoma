@@ -16,7 +16,8 @@ Reads models from `/runpod-volume/models/` and writes full-resolution outputs to
 - `fetch_image` — returns a single saved image from `/runpod-volume/outputs/<file>` (JPEG preview by default, or `raw: true` for PNG).
 - `download_model` — downloads an `https://` model/LoRA URL into `/runpod-volume/models/<folder>/<filename>` atomically.
   - For gated downloads, `bearer_token_env` may name only a token from `TOKEN_HOSTS` in `handler.py`: `HF_TOKEN` (sent only to huggingface.co / hf.co) or `CIVITAI_TOKEN` (civitai.com). The worker refuses any other name or host before sending anything.
-  - The token is never forwarded across a redirect.
+  - After a redirect, the token is re-attached only if the new URL is `https` and on one of that token's hosts. A same-host redirect (for example a renamed Hugging Face repo) keeps it; a redirect to a CDN, another site or plain `http` drops it.
+  - Downloads leave `MIN_FREE_GB` free: the worker refuses up front if the volume is already below that, refuses a file whose `Content-Length` won't fit, and stops a download without one once it passes the limit. The partial file is deleted.
   - To add a source, edit `TOKEN_HOSTS`. Never pass a variable name through from a caller.
 
 ## Recommended Runpod Serverless settings

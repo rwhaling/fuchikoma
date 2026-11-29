@@ -295,6 +295,7 @@ def handle_download_model(inp: dict[str, Any], models_root: Path, volume_root: P
 
     # Check the token rules before touching the disk or the network.
     token = _download_token(inp.get("bearer_token_env"), url)
+    token_hosts = TOKEN_HOSTS[str(inp["bearer_token_env"])] if token else ()
     dest = safe_subpath(models_root / folder, filename)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not inp.get("overwrite"):
@@ -305,10 +306,16 @@ def handle_download_model(inp: dict[str, Any], models_root: Path, volume_root: P
             "size_mb": round(dest.stat().st_size / (1024 * 1024), 1),
         }
 
+    # Same floor as run_batch: leave MIN_FREE_GB free after the download.
+    free = shutil.disk_usage(volume_root).free
+    max_bytes = int(free - MIN_FREE_GB * 1024**3)
+    if max_bytes <= 0:
+        raise DiskSpaceError(f"insufficient free space on volume: {free / 1024**3:.2f} GB free, {MIN_FREE_GB} GB must stay free")
+
     fd, tmp = tempfile.mkstemp(prefix=f".{filename}.", dir=str(dest.parent))
     os.close(fd)
     try:
-        download_to(url, Path(tmp), token)
+        download_to(url, Path(tmp), token, token_hosts=token_hosts, max_bytes=max_bytes)
         os.replace(tmp, dest)
     except BaseException:
         try:
@@ -348,15 +355,68 @@ def _download_token(token_env: Any, url: str) -> str | None:
     return token
 
 
-def download_to(url: str, path: Path, token: str | None = None, timeout: float = 600) -> None:
-    """Stream `url` into `path`. The token is an *unredirected* header, so it
-    is sent to `url`'s host only and never follows a redirect elsewhere (Hugging
-    Face redirects to a CDN with a pre-signed URL that needs no token)."""
+class DiskSpaceError(RuntimeError):
+    pass
+
+
+class _TokenRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows redirects, re-attaching the token only when the new URL is
+    https and on one of the token's own hosts.
+
+    urllib carries ordinary headers across redirects but not *unredirected*
+    ones, so the token is always attached as unredirected and decided again
+    at every hop: a same-host redirect (e.g. a renamed Hugging Face repo)
+    keeps it; a redirect to a CDN, another site, or plain http drops it.
+    """
+
+    def __init__(self, token: str | None, hosts: tuple[str, ...]):
+        super().__init__()
+        self.token = token
+        self.hosts = hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and self.token:
+            parts = urllib.parse.urlsplit(newurl)
+            if parts.scheme == "https" and _host_allowed(parts.hostname or "", self.hosts):
+                new.add_unredirected_header("Authorization", f"Bearer {self.token}")
+        return new
+
+
+def download_to(
+    url: str,
+    path: Path,
+    token: str | None = None,
+    *,
+    token_hosts: tuple[str, ...] = (),
+    max_bytes: int | None = None,
+    timeout: float = 600,
+) -> None:
+    """Stream `url` into `path`.
+
+    The token goes to `url` (already checked by `_download_token`) and, after
+    a redirect, only to https URLs on `token_hosts`. With `max_bytes`, a
+    download whose Content-Length is too large is refused before any data is
+    written, and one without a Content-Length is cut off once it passes the
+    limit. The caller deletes the partial file.
+    """
     req = urllib.request.Request(url, headers={"User-Agent": "fuchikoma-image/1.0"})
     if token:
         req.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(path, "wb") as out:
-        shutil.copyfileobj(r, out, length=1 << 20)
+    opener = urllib.request.build_opener(_TokenRedirectHandler(token, token_hosts))
+    with opener.open(req, timeout=timeout) as r, open(path, "wb") as out:
+        if max_bytes is not None:
+            length = r.headers.get("Content-Length")
+            if length and length.isdigit() and int(length) > max_bytes:
+                raise DiskSpaceError(
+                    f"download is {int(length) / 1024**3:.2f} GB but only {max_bytes / 1024**3:.2f} GB may be used"
+                )
+        written = 0
+        while chunk := r.read(1 << 20):
+            written += len(chunk)
+            if max_bytes is not None and written > max_bytes:
+                raise DiskSpaceError(f"download passed the {max_bytes / 1024**3:.2f} GB space limit; stopped")
+            out.write(chunk)
 
 
 def dispatch(

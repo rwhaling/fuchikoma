@@ -203,3 +203,131 @@ def test_per_job_timeout_still_applies_when_budget_is_larger(tmp_path):
     comfy = FakeComfy(clock, cost=10.0)
     dispatch(batch(1, job_timeout_seconds=60), client=comfy, volume_root=tmp_path, clock=clock)
     assert comfy.timeouts == [60.0]
+
+
+# --- redirects keep the token only on its own https hosts ------------------------
+
+
+def _redirected(newurl, token="tok-123", hosts=("huggingface.co", "hf.co")):
+    import urllib.request
+
+    from handler import _TokenRedirectHandler
+
+    req = urllib.request.Request("https://huggingface.co/org/repo/resolve/main/m.safetensors")
+    new = _TokenRedirectHandler(token, hosts).redirect_request(req, None, 302, "Found", {}, newurl)
+    return new.unredirected_hdrs.get("Authorization")
+
+
+def test_token_follows_redirects_only_to_its_own_https_hosts():
+    assert _redirected("https://huggingface.co/new-org/repo/resolve/main/m.safetensors") == "Bearer tok-123"
+    assert _redirected("https://cdn-lfs.hf.co/repos/ab/cd") == "Bearer tok-123"
+    assert _redirected("https://cas-bridge.xethub.hf.co.evil.example/x") is None
+    assert _redirected("https://signed-cdn.example.net/file?sig=1") is None
+    assert _redirected("http://huggingface.co/downgraded") is None
+    assert _redirected("https://huggingface.co/x", token=None) is None
+
+
+def test_token_dropped_on_plain_http_redirect_even_to_an_allowed_host(tmp_path, monkeypatch):
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
+    rec = _Recorder()
+    try:
+        download_to(
+            f"http://127.0.0.1:{rec.first.server_address[1]}/start",
+            tmp_path / "m.bin",
+            token="tok-123",
+            token_hosts=("localhost",),
+        )
+        assert rec.seen["first"] == "Bearer tok-123" and rec.seen["second"] is None
+    finally:
+        rec.close()
+
+
+# --- disk space ---------------------------------------------------------------
+
+
+def _serve(body: bytes, content_length: bool):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            if content_length:
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()  # HTTP/1.0: without a length, the body ends at close
+            for i in range(0, len(body), 64 * 1024):
+                self.wfile.write(body[i : i + 64 * 1024])
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+@pytest.mark.parametrize("content_length", [True, False])
+def test_download_over_the_space_limit_is_stopped(tmp_path, monkeypatch, content_length):
+    from handler import DiskSpaceError
+
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
+    srv = _serve(b"x" * (3 << 20), content_length)
+    try:
+        dest = tmp_path / "big.bin"
+        with pytest.raises(DiskSpaceError):
+            download_to(f"http://127.0.0.1:{srv.server_address[1]}/f", dest, max_bytes=1 << 20)
+        written = dest.stat().st_size
+        assert written == 0 if content_length else written <= 1 << 20
+        dest.unlink()
+        download_to(f"http://127.0.0.1:{srv.server_address[1]}/f", dest, max_bytes=4 << 20)
+        assert dest.stat().st_size == 3 << 20
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _download_job():
+    return {
+        "id": "d2",
+        "input": {"action": "download_model", "folder": "loras", "filename": "x.safetensors", "url": "https://huggingface.co/x"},
+    }
+
+
+def test_download_refused_when_volume_is_already_too_full(tmp_path, monkeypatch):
+    from handler import DiskSpaceError
+
+    calls = []
+    monkeypatch.setattr(handler, "download_to", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(handler, "MIN_FREE_GB", 10**9)
+    with pytest.raises(DiskSpaceError, match="must stay free"):
+        dispatch(_download_job(), volume_root=tmp_path)
+    assert calls == [] and list((tmp_path / "models" / "loras").iterdir()) == []
+
+
+def test_failed_download_leaves_no_partial_file(tmp_path, monkeypatch):
+    from handler import DiskSpaceError
+
+    def half_then_fail(url, path, token=None, **kw):
+        assert kw["max_bytes"] > 0 and kw["token_hosts"] == ()
+        path.write_bytes(b"partial")
+        raise DiskSpaceError("passed the limit")
+
+    monkeypatch.setattr(handler, "download_to", half_then_fail)
+    with pytest.raises(DiskSpaceError):
+        dispatch(_download_job(), volume_root=tmp_path)
+    assert list((tmp_path / "models" / "loras").iterdir()) == []
+
+
+def test_download_passes_the_tokens_hosts(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake(url, path, token=None, **kw):
+        seen.update(token=token, **kw)
+        path.write_bytes(b"ok")
+
+    monkeypatch.setenv("HF_TOKEN", "hf-test-token")
+    monkeypatch.setattr(handler, "download_to", fake)
+    job = _download_job()
+    job["input"]["bearer_token_env"] = "HF_TOKEN"
+    out = dispatch(job, volume_root=tmp_path)
+    assert out["status"] == "ok" and seen["token"] == "hf-test-token"
+    assert seen["token_hosts"] == ("huggingface.co", "hf.co")
