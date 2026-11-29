@@ -4,7 +4,8 @@
     fuchikoma-image status                      limits and what's left today (free)
     fuchikoma-image models                      models on the image volume (starts a GPU worker)
     fuchikoma-image run [--async] FLOW.json…    run ComfyUI API-format workflows (--async queues without waiting)
-    fuchikoma-image job-status JOB_ID           check status of an async run job
+    fuchikoma-image job-status ID               check status of an async run_id or job_id
+    fuchikoma-image job-cancel ID               cancel a queued/running async run_id or job_id
     fuchikoma-image fetch RUN_ID/NAME.png       a bigger preview of one saved image
     fuchikoma-image ls [--prefix P] [--glob G] [--offset N] [--limit N]
                                                 saved runs, or saved images matching P/G
@@ -93,8 +94,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("files", nargs="+")
     run.add_argument("--no-post", action="store_true", help="save the previews here but don't post them to the chat")
     run.add_argument("--async", dest="async_run", action="store_true", help="queue the batch and return immediately with job_id and run_id")
-    jst = sub.add_parser("job-status", help="check status of an async run job")
-    jst.add_argument("job_id", help="job_id returned by `run --async`")
+    jst = sub.add_parser("job-status", help="check status of an async run_id or job_id")
+    jst.add_argument("job_id", help="run_id or job_id returned by `run --async`")
+    jcn = sub.add_parser("job-cancel", help="cancel a queued/running async run_id or job_id")
+    jcn.add_argument("job_id", help="run_id or job_id returned by `run --async`")
     fetch = sub.add_parser("fetch", help="a bigger JPEG preview of one saved image")
     fetch.add_argument("file", help="<run_id>/<name>.png, as listed in a run's results")
     fetch.add_argument("--max-side", type=int, default=1600)
@@ -139,6 +142,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "job-status":
         reply = call({"action": "job_status", "job_id": args.job_id})
+        reply.pop("ok", None)
+        print(json.dumps(reply, indent=2))
+        return 0
+
+    if args.cmd == "job-cancel":
+        reply = call({"action": "job_cancel", "job_id": args.job_id})
         reply.pop("ok", None)
         print(json.dumps(reply, indent=2))
         return 0
