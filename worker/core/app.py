@@ -34,6 +34,7 @@ from adapters.matrix_plain import (
 )
 
 from . import commands
+from .images import ImageBroker, ImageSettings, ImageSocket, RunpodEndpoint, UsageLedger, status_line
 from .pi_runner import PiConfig, PiResult, _lookup_user, format_reply, install_agents_md, run_turn
 from .recovery_key import RecoveryKey, RecoveryKeyError
 from .state import LockBusy, RunLock, Volume
@@ -46,6 +47,7 @@ SECRET_ENV_NAMES = (
     "RUNPOD_KEY",
     "MATRIX_BOT_RECOVERY_KEY",
     "MATRIX_CRYPTO_STORE_PASSPHRASE",
+    "IMAGE_RUNPOD_KEY",
 )
 
 REQUIRED_ENV = ("MATRIX_ROOM_ID", "MATRIX_HUMAN_USERS", "MATRIX_BOT_USER")
@@ -81,6 +83,7 @@ class Settings:
     relay_push_url: str | None = None
     e2ee: bool = False
     recovery_key: RecoveryKey | None = None
+    images: ImageSettings | None = None  # None: image generation is off
     pi: PiConfig = field(default_factory=PiConfig)
 
     @classmethod
@@ -101,6 +104,10 @@ class Settings:
                 recovery = RecoveryKey.decode(env["MATRIX_BOT_RECOVERY_KEY"])
             except RecoveryKeyError as e:
                 raise ConfigError(f"MATRIX_BOT_RECOVERY_KEY: {e}") from None
+        try:
+            images = ImageSettings.from_env(env)
+        except ValueError as e:
+            raise ConfigError(f"image settings: {e}") from None
         return cls(
             homeserver=env.get("MATRIX_HOMESERVER", cls.homeserver),
             room_id=env["MATRIX_ROOM_ID"].strip(),
@@ -114,6 +121,7 @@ class Settings:
             relay_push_url=env.get("RELAY_PUSH_URL") or None,
             e2ee=e2ee,
             recovery_key=recovery,
+            images=images,
             pi=PiConfig.from_env(env),
         )
 
@@ -179,6 +187,7 @@ class Bot:
         job_id: str = "local",
         e2ee_client_factory: Callable[..., object] | None = None,
         tmp_root: str | None = None,
+        image_endpoint_factory: Callable[[ImageSettings], object] | None = None,
     ):
         self.s = settings
         self.env = env
@@ -187,7 +196,12 @@ class Bot:
         self.job_id = job_id
         self.scrub = Scrubber(env)
         self.client = client or MatrixClient(settings.homeserver, None)
-        self.pi_turn = pi_turn or (lambda vol, prompt: run_turn(vol, prompt, self.s.pi, self.env))
+        # Per-turn additions to Pi's env (only the image socket path; see
+        # pi_runner.TURN_ENV_ALLOWED). Injected pi_turn fakes can read it too.
+        self.turn_env: dict[str, str] = {}
+        self.pi_turn = pi_turn or (
+            lambda vol, prompt: run_turn(vol, prompt, self.s.pi, self.env, turn_env=self.turn_env)
+        )
         self.stats = {"handled": 0, "pi_turns": 0, "syncs": 0, "errors": []}
         # Plain mode keeps token/device/next_batch in matrix/; encrypted mode
         # uses its own device and keeps them in matrix/e2ee/.
@@ -196,6 +210,8 @@ class Bot:
         self.e2ee_job = None
         self.e2ee_client_factory = e2ee_client_factory
         self.tmp_root = tmp_root
+        self.image_endpoint_factory = image_endpoint_factory
+        self.image_ledger = UsageLedger(self.volume.matrix_dir / "image_usage.json", now)
 
     # --- auth ------------------------------------------------------------
 
@@ -408,11 +424,49 @@ class Bot:
 
         log(f"pi turn for {event_id} ({len(body)} chars)")
         self.stats["pi_turns"] += 1
+        broker = self._image_broker()
         with Typing(lambda on: self.call(self.client.typing, self.s.room_id, self.s.bot_user, on), self.s.typing_refresh):
-            result = self.pi_turn(self.volume, body)
+            if broker is None:
+                result = self.pi_turn(self.volume, body)
+            else:
+                pi_ids = _lookup_user(self.s.pi.run_as) if self.s.pi.run_as else None
+                with ImageSocket(broker, pi_ids, tmp_root=self.tmp_root) as sock:
+                    self.turn_env = sock.env
+                    try:
+                        result = self.pi_turn(self.volume, body)
+                    finally:
+                        self.turn_env = {}
         if not result.ok:
             self.stats["errors"].append({"event_id": event_id, "exit": result.exit_code, "timed_out": result.timed_out})
-        self.reply(event_id, format_reply(result, self.s.pi.timeout))
+        text = format_reply(result, self.s.pi.timeout)
+        if broker is not None and broker.summary():
+            text = f"{text}\n\n{broker.summary()}"
+            self.stats["image_jobs"] = self.stats.get("image_jobs", 0) + broker.turn_jobs
+        self.reply(event_id, text)
+        if broker is not None:
+            self._post_images(event_id, broker)
+
+    # --- images ----------------------------------------------------------
+
+    def _image_broker(self) -> ImageBroker | None:
+        settings = self.s.images
+        if settings is None:
+            return None
+        factory = self.image_endpoint_factory or _default_image_endpoint
+        prefix = "fk-" + time.strftime("%Y%m%dT%H%M%S", time.gmtime(self.now()))
+        return ImageBroker(settings, factory(settings), self.image_ledger, prefix)
+
+    def _post_images(self, event_id: str, broker: ImageBroker) -> None:
+        """Images go out after the text reply. A failed upload gets a short
+        notice instead of failing the job: a retried job would run Pi (and
+        the GPU) again."""
+        for i, img in enumerate(broker.to_post):
+            try:
+                self.call(self.transport.send_image, self.s.room_id, img.data, img.mime, img.name, f"{event_id}-img{i}")
+                self.stats["images_posted"] = self.stats.get("images_posted", 0) + 1
+            except MatrixError as e:
+                log(f"image post failed: {e.status} {e.errcode}")
+                self.reply(f"{event_id}-imgerr{i}", f"⚠️ Couldn't post {img.name}: {self.scrub(str(e))[:200]}")
 
     def reply(self, event_id: str, text: str) -> None:
         parts = commands.split_message(self.scrub(text), self.s.reply_limit)
@@ -443,6 +497,7 @@ class Bot:
             pass
         lines.append(f"• secrets dir private: {'yes' if v.permissions_ok() else 'NO'}")
         lines.append(self._e2ee_status_line())
+        lines.append(status_line(self.s.images, self.image_ledger))
         lines.append(f"• handled ids remembered: {len(v.get_handled_ids())}")
         worker = self.env.get("RUNPOD_POD_ID", "local")
         lines.append(f"• worker: {worker}, job {self.job_id}, image {self.env.get('IMAGE_REVISION', 'dev')}")
@@ -463,6 +518,10 @@ class Bot:
             f"store: {source} ({job.get('backups', 0)} backups, "
             f"{'encrypted at rest' if job.get('sealed') else 'not encrypted at rest'})"
         )
+
+
+def _default_image_endpoint(settings: ImageSettings) -> RunpodEndpoint:
+    return RunpodEndpoint(settings.endpoint_id, settings.api_key, timeout=settings.job_timeout, poll=settings.poll_interval)
 
 
 def _default_e2ee_client(**kwargs):

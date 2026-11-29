@@ -65,8 +65,8 @@ worker/
   tests/                     pytest (no network), plus Synapse-backed E2EE tests
 relay/
   src/index.js, wrangler.toml, test/   Cloudflare Worker + node:test tests
-image-worker/                GPU ComfyUI worker on its own endpoint/volume (see image-worker/README.md);
-                             not yet wired into the chat
+image-worker/                GPU ComfyUI worker on its own endpoint/volume (see image-worker/README.md)
+contracts/image-worker/      example payloads both workers test against (docs/image-api.md)
 scripts/
   pusher.py                  list / set / delete the bot's pusher (stdlib only)
   smoke_test.py              relay and runpod smoke tests (stdlib only)
@@ -107,6 +107,11 @@ them as `{{ RUNPOD_SECRET_<name> }}`.
 | `MATRIX_E2EE` | no | `1` to use an encrypted room; see [Turning on encryption](#turning-on-encryption) |
 | `MATRIX_BOT_RECOVERY_KEY` | with E2EE (secret) | Written by `tools/e2ee_bootstrap.py`; restores the bot's identity on a new device |
 | `MATRIX_CRYPTO_STORE_PASSPHRASE` | no (secret) | Encrypts the crypto store at rest (AES-256-GCM, scrypt). Changing it makes the store unreadable, which then forces a new device |
+| `IMAGE_ENDPOINT_ID` | for images | The image-worker endpoint. Images are off unless this and `IMAGE_RUNPOD_KEY` are set |
+| `IMAGE_RUNPOD_KEY` | for images (secret) | A scoped Runpod key for the image endpoint only; held by the handler, never by Pi |
+| `IMAGE_MAX_JOBS_PER_REQUEST`, `_PER_TURN`, `_PER_DAY`, `IMAGE_MAX_CALLS_PER_TURN` | no | Caps; defaults 4, 8, 40 workflows and 6 GPU calls per turn |
+| `IMAGE_GPU_PRICE_PER_HOUR` | no | The image GPU's $/hour, so replies and `!status` show a cost estimate |
+| `IMAGE_IDLE_SECONDS`, `IMAGE_JOB_TIMEOUT_SECONDS` | no | Default 30 (match the image endpoint's idle timeout) and 900 (cancel a job after this) |
 
 With E2EE on, `MATRIX_BOT_PASSWORD` is required and `MATRIX_ACCESS_TOKEN` is
 not used: the encrypted device logs itself in.
@@ -220,6 +225,28 @@ get an encrypted "please resend". The design and library choice are in
 
 To go back, unset `MATRIX_E2EE` and point `MATRIX_ROOM_ID` at the old room.
 The plain device's state in `matrix/` is untouched by encrypted mode.
+
+## Images
+
+Pi can make images on the image worker (`image-worker/`, a separate GPU
+endpoint) through the `fuchikoma-image` command. The root handler makes the
+Runpod calls with its own key, enforces the caps, and posts the previews to
+the room after Pi's reply: as `m.image`, encrypted in an encrypted room.
+Details: [docs/image-api.md](docs/image-api.md).
+
+1. **Image endpoint.** Deploy `ghcr.io/<owner>/fuchikoma-image` as described in
+   `image-worker/README.md`, with max workers 1, and put some models on its
+   volume.
+2. **Key (free).** Create a scoped Runpod key with access to the image endpoint
+   only (not the relay's key). Store it as a Runpod secret `image_runpod_key`.
+3. **Chat endpoint env (free).** Set `IMAGE_ENDPOINT_ID=<image endpoint id>`,
+   `IMAGE_RUNPOD_KEY={{ RUNPOD_SECRET_image_runpod_key }}`, and optionally the
+   caps and `IMAGE_GPU_PRICE_PER_HOUR`. Then deploy the new chat image.
+4. 💲 **Check.** Send `!status`; it should show `images: on, today 0/40
+   workflows`. Then ask Pi for an image. The first one includes a GPU cold
+   start of a few minutes.
+
+To turn images off again, unset `IMAGE_ENDPOINT_ID`.
 
 ## Development
 

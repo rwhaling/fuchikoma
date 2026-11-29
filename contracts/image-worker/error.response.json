@@ -1,0 +1,4 @@
+{
+  "status": "error",
+  "error": "ValueError: run_batch requires a non-empty 'jobs' list"
+}
