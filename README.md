@@ -26,7 +26,8 @@ You (Element)                matrix.org                 Cloudflare Worker       
   Claude Code + Runpod MCP) to bootstrap a deployment and develop private Task
   Capsules cleanly outside this repo.
 - **docs/plan.md** is the original design and implementation plan (historical
-  reference; Parts A and B are implemented).
+  reference; Part A is implemented and Part B mostly — no server-side room-key
+  backup).
 
 The MVP room is unencrypted. End-to-end encryption is built but off by
 default (`MATRIX_E2EE=1`). See [Turning on encryption](#turning-on-encryption)

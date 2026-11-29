@@ -18,23 +18,20 @@ and verify infrastructure without manual copy-paste:
 
 | Tool | Purpose | Setup |
 |---|---|---|
-| **Runpod MCP server** | Create/inspect volumes, endpoints, secrets, stock, and billing via structured tool calls | Connect `https://mcp.runpod.io/` in your agent's MCP config (OAuth or API key) |
+| **Runpod MCP server** | Create/inspect volumes, endpoints, secrets, stock, and billing via structured tool calls | Connect Runpod's hosted MCP server (`https://mcp.runpod.io/`; see Runpod's MCP docs for current auth setup) |
 | **`gh` CLI** | Inspect GitHub Actions builds, published GHCR SHA tags, and PRs | `gh auth login` |
 | **`wrangler` CLI** | Deploy the Cloudflare Worker push gateway (`relay/`) | `npx wrangler login` |
 | **Python ≥ 3.12** | Run local tests, `scripts/smoke_test.py`, and one-time `tools/e2ee_bootstrap.py` | Local venv |
 
 ### Ground rules to give your agent up front
-Paste or adapt these rules at the start of a bootstrap session:
+Have your agent read **[CLAUDE.md](../CLAUDE.md#ground-rules-owners-standing-preferences)**
+first — all of its security, secret-handling, and commit rules apply to
+deployments too. In particular:
 
-1. **Never set `workers.min` (Active Workers) above `0`.** Every serverless
-   endpoint scales to zero when idle.
-2. **Quote cost before creating billable resources** (monthly volume rate,
-   hourly CPU/GPU rate) and wait for explicit approval.
-3. **Verify every mutation with a read-back** (`get_endpoint`, `list_pods`,
-   `list_network_volumes`) — especially deleting temporary staging pods.
-4. **Never commit secrets, personal IDs, or private workloads** to this repo.
-   Keep `.env.local` git-ignored and store runtime secrets in Runpod Secrets
-   (`{{ RUNPOD_SECRET_... }}`) and Cloudflare Workers secrets.
+- **Quote costs and get explicit approval** before creating billable resources
+  or running GPU jobs, and **never set Active Workers (`workers.min`) above `0`**.
+- **Verify every mutation with a read-back** (`get_endpoint`, `list_pods`,
+  `list_network_volumes`) — especially deleting temporary staging pods.
 
 ---
 
@@ -64,8 +61,9 @@ Have your coding agent walk through these stages in order:
    classic GitHub PAT with `read:packages` only.)*
 2. Create Runpod secrets (`openrouter_api_key`, `matrix_bot_password`,
    `push_secret`).
-3. Create the CPU Serverless endpoint (`cpu3g`, `min: 0`, `max: 1`,
-   `idleTimeout: 60`, `timeout: 1800`, FlashBoot ON) mounting the volume.
+3. Create the CPU Serverless endpoint (`cpu3g` — optionally with fallback CPU
+   flavors such as `cpu5g` / `cpu3c` to avoid single-pool throttling — `min: 0`,
+   `max: 1`, `idleTimeout: 60`, `timeout: 1800`, FlashBoot ON) mounting the volume.
 4. Create a **scoped** Runpod API key restricted to that single CPU endpoint,
    and deploy `relay/` with `wrangler secret put` + `wrangler deploy`.
 5. Smoke test:
@@ -74,8 +72,14 @@ Have your coding agent walk through these stages in order:
    - Send `!status` in Element → verifies the full loop with `$0` LLM spend.
 
 ### Stage C — Turn on End-to-End Encryption (recommended)
-1. Run `python -m tools.e2ee_bootstrap` locally once to create the bot's
-   cross-signing identity (`~/fuchikoma-recovery-key.txt`, mode `0600`).
+1. Run `e2ee_bootstrap` locally once from `worker/` (Python ≥ 3.12) to create
+   the bot's cross-signing identity (`~/fuchikoma-recovery-key.txt`, mode `0600`):
+   ```sh
+   cd worker && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+   .venv/bin/python -m tools.e2ee_bootstrap   # reads MATRIX_BOT_USER from .env.local
+   ```
+   *(On matrix.org, replacing an existing cross-signing identity with `--replace`
+   requires browser approval; the tool prints the URL.)*
 2. Save the recovery key and a random `MATRIX_CRYPTO_STORE_PASSPHRASE`
    (`openssl rand -hex 32`) as Runpod secrets, then delete the local key file.
 3. Create a new encrypted private Matrix room, invite the bot, set
@@ -87,12 +91,19 @@ Have your coding agent walk through these stages in order:
    endpoint (pick a GPU pool with `HIGH` stock in your volume's datacenter,
    `min: 0`, `max: 1`, `idleTimeout: 30`, FlashBoot ON).
 2. Stage base model weights onto `/runpod-volume/models/` — cheapest via a
-   short-lived `$0.06/hr` CPU pod mounting the volume (remember to terminate it
-   immediately and verify `list_pods` returns `0`!), or via `download_model`.
+   short-lived CPU pod mounting the volume (check the hourly price shown before
+   creating it, and terminate it immediately after with `list_pods` read-back),
+   or via `download_model`.
 3. Create a **second scoped** Runpod API key (Read/Write, restricted to the GPU
    endpoint only), store it as a Runpod secret, and set `IMAGE_ENDPOINT_ID`,
    `IMAGE_RUNPOD_KEY`, and `IMAGE_GPU_PRICE_PER_HOUR` on the chat endpoint.
-4. Test in Element: `!status` → `fuchikoma-image models` → a 1–2 image test run.
+4. **Test in Element (note: each GPU request bills active GPU time):**
+   - Send `!status` (free; should show `images: on (via GPU worker)` or
+     `images: on (shared volume)`).
+   - Ask Pi to list the models on the image volume (Pi runs `fuchikoma-image
+     models` internally through its per-turn socket — you don't type
+     `fuchikoma-image` directly in Element).
+   - Ask Pi for a 1–2 image test run.
 
 ---
 
@@ -106,36 +117,40 @@ and upload it to `/runpod-volume/work/main/<task-name>/` (owned by `pi`, uid
 
 ### Recommended capsule structure
 ```text
-/runpod-volume/work/main/<task-name>/
-  TASK.md              # Goals, preferences, staged model filenames, CLI rules
-  build_workflow.py    # Small stdlib helper that emits valid ComfyUI API JSON
-  skills/              # Domain/prompting guides the deployed agent can read
-  workflows/           # Reference API-format workflow JSON templates
+/runpod-volume/work/main/
+  AGENTS.md                  # Short index: one line per capsule -> path to TASK.md
+  <task-name>/
+    TASK.md                  # Goals, preferences, staged model filenames, CLI rules
+    build_workflow.py        # Small stdlib helper that emits valid ComfyUI API JSON
+    skills/                  # Domain/prompting guides the deployed agent can read
+    workflows/               # Reference API-format workflow JSON templates
 ```
 
-### Why this split works well
-- **Clean separation:** `fuchikoma` stays a generic, auditable platform that
-  you can open-source and share safely.
-- **Persistent agent memory:** Every turn, the deployed Pi agent wakes up with
-  `cwd = /runpod-volume/work/main` and can read `<task-name>/TASK.md` on
-  demand without bloating the system prompt (`AGENTS.md`).
-- **Fast iteration:** Use your local coding agent to prototype scripts, run
-  large multi-worker GPU batches, and sync refined helpers/notes into the
-  capsule; then operate and browse interactively from your phone in Element.
+### How Pi finds capsules & visibility notes
+- **Discovery:** Pi automatically loads `AGENTS.md` from its agent dir (copied
+  from `worker/templates/AGENTS.md`) and from its working directory
+  (`/runpod-volume/work/main/AGENTS.md`), so keeping a short 1-line-per-capsule
+  index in `work/main/AGENTS.md` lets Pi find `<task-name>/TASK.md` on demand
+  without bloating the main system prompt.
+- **Visibility:** Capsules live in `work/main/`, which is readable and writable
+  by `pi` (so anything Pi reads or executes can access them), and in
+  shared-volume mode the GPU worker can read them too. Keep workflow knowledge
+  in capsules — **never credentials or secrets**.
 
 ---
 
 ## 4. Context & Cost Hygiene Tips
 
 - **Watch LLM context growth in long sessions:** Images and large tool outputs
-  accumulate quickly in token count. Run `/compact` after heavy inspection
-  turns, or delegate visual inspection (contact sheets, screenshots) to a
-  stateless `--no-session` vision sub-agent that returns only a short text/JSON
-  critique to your main coding session.
+  accumulate quickly in token count. Compact or restart long sessions regularly
+  (e.g. `/compact` in Pi or Claude Code), and delegate visual inspection
+  (contact sheets, screenshots) to a separate stateless session (such as
+  `pi --print --no-session`) that returns only a short text/JSON critique to
+  your main coding session.
 - **Pick the right `PI_MODEL` for the job:** Switching models on the chat
   worker is a single env var (`PI_MODEL` on the Runpod endpoint, zero code
   change). Fast, low-cost OpenRouter models work well for routine orchestration
   and browsing; save frontier models for architecture and debugging.
 - **Batch GPU work by model/LoRA:** In ComfyUI, swapping a UNET or LoRA
   re-patches weights on every swap. Grouping workflows by `(model, lora,
-  weight)` keeps steady-state throughput 3–4× faster.
+  weight)` keeps steady-state throughput noticeably faster.
