@@ -92,6 +92,9 @@ class FakeMatrix:
         self.logins = []
         self.pushers = []
         self.fail_send_on = None
+        self.uploads = []  # (bytes, content_type, filename)
+        self.messages = []  # (room, content, txn) for non-notice messages
+        self.fail_upload = False
 
     def add(self, body, sender=HUMAN, ts=None, msgtype="m.text", **extra):
         eid = f"$e{len(self.timeline)}"
@@ -127,6 +130,21 @@ class FakeMatrix:
         self.txns.add(txn_id)
         self.sent.append((room, body, txn_id))
         return f"$sent{len(self.sent)}"
+
+    def send_message(self, room, content, txn_id=None):
+        self._auth()
+        if txn_id in self.txns:
+            return "$dup"
+        self.txns.add(txn_id)
+        self.messages.append((room, content, txn_id))
+        return f"$msg{len(self.messages)}"
+
+    def upload(self, data, content_type, filename):
+        self._auth()
+        if self.fail_upload:
+            raise MatrixError(413, "M_TOO_LARGE", "upload too large")
+        self.uploads.append((data, content_type, filename))
+        return f"mxc://example.org/media{len(self.uploads)}"
 
     def typing(self, room, user, typing, timeout_ms=60000):
         self._auth()

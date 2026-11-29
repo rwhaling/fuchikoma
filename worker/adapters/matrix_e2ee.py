@@ -24,6 +24,7 @@ never answers in plain text inside an encrypted room.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import threading
@@ -39,7 +40,7 @@ from nio import (
 from nio.crypto.cross_signing import cross_signing_sidecar_path
 from nio.exceptions import EncryptionError, LocalProtocolError
 
-from .matrix_plain import MatrixError, SyncBatch, Unauthorized
+from .matrix_plain import MatrixError, SyncBatch, Unauthorized, image_info
 
 log = logging.getLogger("fuchikoma.e2ee")
 
@@ -289,21 +290,47 @@ class EncryptedRoomClient:
         return self.loop.run(self._send_notice(room_id, body, txn_id))
 
     async def _send_notice(self, room_id: str, body: str, txn_id: str | None) -> str:
-        c = self.client
-        assert c is not None
-        room = c.rooms.get(room_id)
+        return await self._send_encrypted(room_id, {"msgtype": "m.notice", "body": body}, txn_id)
+
+    def _require_encrypted(self, room_id: str) -> None:
+        room = self.client.rooms.get(room_id) if self.client else None
         if room is None or not room.encrypted:
             raise E2EEError(f"refusing to send: {room_id} is not known to be an encrypted room")
-        resp = await c.room_send(
-            room_id,
-            "m.room.message",
-            {"msgtype": "m.notice", "body": body},
-            tx_id=txn_id,
-            ignore_unverified_devices=True,
-        )
+
+    async def _send_encrypted(self, room_id: str, content: dict, txn_id: str | None) -> str:
+        c = self.client
+        assert c is not None
+        self._require_encrypted(room_id)
+        resp = await c.room_send(room_id, "m.room.message", content, tx_id=txn_id, ignore_unverified_devices=True)
         _raise_for(resp, "send")
         await self._maintain()
         return getattr(resp, "event_id", "")
+
+    def send_image(self, room_id: str, data: bytes, mime: str, filename: str, txn_id: str | None = None) -> str:
+        assert self.loop is not None
+        return self.loop.run(self._send_image(room_id, data, mime, filename, txn_id))
+
+    async def _send_image(self, room_id: str, data: bytes, mime: str, filename: str, txn_id: str | None) -> str:
+        """Encrypt the image, upload the ciphertext, and send an m.image whose
+        `file` carries the key: the homeserver only ever stores ciphertext."""
+        c = self.client
+        assert c is not None
+        # Check before uploading anything, so no media is stored for a room
+        # we'd then refuse to post to.
+        self._require_encrypted(room_id)
+        resp, keys = await c.upload(
+            lambda *_: io.BytesIO(data), content_type=mime, filename=filename, encrypt=True, filesize=len(data)
+        )
+        _raise_for(resp, "upload")
+        if not keys or not getattr(resp, "content_uri", None):
+            raise E2EEError("encrypted upload returned no key or content URI")
+        content = {
+            "msgtype": "m.image",
+            "body": filename,
+            "file": {**keys, "url": resp.content_uri},
+            "info": image_info(data, mime),
+        }
+        return await self._send_encrypted(room_id, content, txn_id)
 
     # --- status ----------------------------------------------------------
 

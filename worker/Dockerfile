@@ -36,8 +36,12 @@ COPY handler.py /app/handler.py
 COPY core /app/core
 COPY adapters /app/adapters
 COPY templates /app/templates
-# One-time E2EE setup tool (python -m tools.e2ee_bootstrap); not used by jobs.
+# tools/: the one-time E2EE setup tool (python -m tools.e2ee_bootstrap), and
+# fuchikoma-image, Pi's image command (system python3, stdlib only; it talks to
+# the handler's per-turn socket and holds no key).
 COPY tools /app/tools
+RUN chmod 755 /app/tools/fuchikoma_image.py \
+    && ln -s /app/tools/fuchikoma_image.py /usr/local/bin/fuchikoma-image
 
 # /app is root-owned and read-only to pi; the handler itself runs as root so it
 # can read the root-only matrix/ and sessions/ dirs on the volume.

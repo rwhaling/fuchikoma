@@ -383,3 +383,60 @@ def test_bootstrap_refuses_existing_identity_and_replaces_with_password(world):
         assert oct((world.tmp / "k3.txt").stat().st_mode & 0o777) == "0o600"
     finally:
         mx.logout()
+
+
+# --- encrypted images ---------------------------------------------------------------
+
+
+def test_bot_posts_an_encrypted_image_the_owner_can_decrypt(world, tmp_path):
+    import base64
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from nio import RoomEncryptedImage
+    from nio.crypto.attachments import decrypt_attachment
+
+    from core.images import SOCKET_ENV, ImageSettings
+    from test_images import FLOW, FakeEndpoint, contract
+
+    world.run()  # join + cross-sign
+    world.owner.send(world.room_id, "draw a cat")
+    bot = world.bot(IMAGE_RUNPOD_KEY="rpa_test_key_0123456789")
+    bot.s.images = ImageSettings(endpoint_id="img", api_key="rpa_test_key_0123456789")
+    bot.image_endpoint_factory = lambda s: FakeEndpoint()
+    work = tmp_path / "pi-work"
+    work.mkdir()
+    (work / "cat.json").write_text(json.dumps(FLOW))
+    cli = Path(__file__).resolve().parents[1] / "tools" / "fuchikoma_image.py"
+
+    def turn(vol, prompt):
+        r = subprocess.run(
+            [sys.executable, str(cli), "run", "cat.json"],
+            cwd=work, env={"PATH": "/usr/bin:/bin", SOCKET_ENV: bot.turn_env[SOCKET_ENV]},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        return PiResult(True, "Here's your cat.", 0, "", False, 0.1)
+
+    bot.pi_turn = turn
+    assert bot.run()["images_posted"] == 1
+
+    events = world.owner.sync()
+    images = [e for e in events if isinstance(e, RoomEncryptedImage) and e.sender == world.bot_id]
+    assert len(images) == 1, [type(e).__name__ for e in events]
+    img = images[0]
+    server, media_id = img.url[len("mxc://"):].split("/", 1)
+    r = requests.get(
+        f"{HS}/_matrix/client/v1/media/download/{server}/{media_id}",
+        headers={"Authorization": f"Bearer {world.owner.token}"},
+        proxies=NO_PROXY,
+        timeout=10,
+    )
+    r.raise_for_status()
+    expected = base64.b64decode(contract("run_batch.response.json")["previews"][0]["data_b64"])
+    assert r.content != expected  # the homeserver only stores ciphertext
+    plain = decrypt_attachment(r.content, img.key["k"], img.hashes["sha256"], img.iv)
+    assert plain == expected
+    assert world.raw_message_types() == {"m.room.encrypted"}

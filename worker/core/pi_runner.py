@@ -88,7 +88,15 @@ def _lookup_user(name: str) -> tuple[int, int] | None:
         return None
 
 
-def build_env(volume: Volume, cfg: PiConfig, source_env: dict[str, str]) -> dict[str, str]:
+# Per-turn additions to Pi's environment. Only these names are accepted, and
+# none of them may ever carry a secret: FUCHIKOMA_IMAGE_SOCKET is the path of
+# the root handler's image socket for this turn (core/images.py).
+TURN_ENV_ALLOWED = ("FUCHIKOMA_IMAGE_SOCKET",)
+
+
+def build_env(
+    volume: Volume, cfg: PiConfig, source_env: dict[str, str], turn_env: dict[str, str] | None = None
+) -> dict[str, str]:
     """The *entire* environment Pi gets. Keep this list short."""
     env = {
         "HOME": str(volume.home_dir),
@@ -102,6 +110,10 @@ def build_env(volume: Volume, cfg: PiConfig, source_env: dict[str, str]) -> dict
     key = source_env.get(cfg.api_key_env)
     if key:
         env[cfg.api_key_env] = key
+    for name, value in (turn_env or {}).items():
+        if name not in TURN_ENV_ALLOWED:
+            raise ValueError(f"{name} is not allowed in Pi's environment")
+        env[name] = value
     return env
 
 
@@ -124,7 +136,7 @@ def build_command(cfg: PiConfig, session_path: Path, prompt: str, env: dict[str,
     # runuser lives in /usr/sbin (not in Pi's minimal PATH) and may reset
     # HOME/PATH; `env` re-applies them explicitly. The model key travels
     # through the inherited environment, never argv.
-    pinned = [f"{k}={env[k]}" for k in ("HOME", "PATH", "PI_CODING_AGENT_DIR") if k in env]
+    pinned = [f"{k}={env[k]}" for k in ("HOME", "PATH", "PI_CODING_AGENT_DIR", *TURN_ENV_ALLOWED) if k in env]
     return ["/usr/sbin/runuser", "-u", cfg.run_as, "--", "/usr/bin/env", *pinned, *pi_cmd]
 
 
@@ -148,6 +160,7 @@ def run_turn(
     cfg: PiConfig,
     source_env: dict[str, str] | None = None,
     tmp_root: str | None = None,
+    turn_env: dict[str, str] | None = None,
 ) -> PiResult:
     source_env = dict(os.environ if source_env is None else source_env)
     if not cfg.model:
@@ -169,7 +182,7 @@ def run_turn(
                 os.chown(local, *uid_gid)
             os.chmod(local, 0o600)
 
-        env = build_env(volume, cfg, source_env)
+        env = build_env(volume, cfg, source_env, turn_env)
         cmd = build_command(cfg, local, prompt, env)
         started = time.monotonic()
         timed_out = False
