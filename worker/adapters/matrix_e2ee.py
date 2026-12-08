@@ -52,12 +52,13 @@ class E2EEError(MatrixError):
         super().__init__(0, "FK_E2EE", message)
 
 
-def e2ee_sync_filter(room_id: str, limit: int = 50) -> dict[str, Any]:
-    """Only the configured room, but every event type: decryption needs
+def e2ee_sync_filter(room_id: str | tuple[str, ...] | list[str], limit: int = 50) -> dict[str, Any]:
+    """Only the configured room(s), but every event type: decryption needs
     m.room.encrypted in the timeline and membership/encryption state."""
+    rooms = [room_id] if isinstance(room_id, str) else list(room_id)
     return {
         "room": {
-            "rooms": [room_id],
+            "rooms": rooms,
             "timeline": {"limit": limit},
             "ephemeral": {"types": []},
             "account_data": {"types": []},
@@ -107,6 +108,7 @@ class EncryptedRoomClient:
         key_wait_ms: int = 3000,
         timeline_limit: int = 50,
         request_timeout: float = 60.0,
+        extra_room_ids: tuple[str, ...] = (),
     ):
         self.homeserver = homeserver
         self.user_id = user_id
@@ -114,10 +116,11 @@ class EncryptedRoomClient:
         self.token = access_token
         self.store_dir = store_dir
         self.room_id = room_id
+        self.room_ids = (room_id, *(r for r in extra_room_ids if r and r != room_id))
         self.human_users = human_users
         self.recovery = recovery
         self.key_wait_ms = key_wait_ms
-        self.filter = e2ee_sync_filter(room_id, timeline_limit)
+        self.filter = e2ee_sync_filter(self.room_ids, timeline_limit)
         self.request_timeout = request_timeout
         self.loop: LoopThread | None = None
         self.client: AsyncClient | None = None
@@ -202,8 +205,8 @@ class EncryptedRoomClient:
         await self._maintain()
         return resp
 
-    def _invited_by_human(self, resp) -> bool:
-        info = resp.rooms.invite.get(self.room_id)
+    def _invited_by_human(self, resp, room_id: str) -> bool:
+        info = resp.rooms.invite.get(room_id)
         if info is None:
             return False
         for ev in info.invite_state:
@@ -234,8 +237,12 @@ class EncryptedRoomClient:
         c = self.client
         assert c is not None
         resp = await self._sync_once(since)
-        if self.room_id not in resp.rooms.join and self._invited_by_human(resp):
-            _raise_for(await c.join(self.room_id), "join")
+        joined_any = False
+        for rid in self.room_ids:
+            if rid not in resp.rooms.join and self._invited_by_human(resp, rid):
+                _raise_for(await c.join(rid), "join")
+                joined_any = True
+        if joined_any:
             self.joined_now = True
             resp = await self._sync_once(resp.next_batch)
         if self.cross_signing == "not checked":
@@ -243,7 +250,7 @@ class EncryptedRoomClient:
 
         items, limited = self._timeline(resp)
         next_batch = resp.next_batch
-        if any(isinstance(i, MegolmEvent) for i in items):
+        if any(isinstance(ev, MegolmEvent) for _, ev in items):
             # Room keys can trail the message by a moment: give them one more
             # (long-polling) sync before giving up on those events.
             extra = await self._sync_once(next_batch, self.key_wait_ms)
@@ -251,14 +258,21 @@ class EncryptedRoomClient:
             items += more
             limited = limited or more_limited
             next_batch = extra.next_batch
-            items = [self._retry_decrypt(i) for i in items]
-        return SyncBatch([self._as_dict(i) for i in items], next_batch, limited)
+            items = [(rid, self._retry_decrypt(ev)) for rid, ev in items]
+        return SyncBatch([self._as_dict(ev, rid) for rid, ev in items], next_batch, limited)
 
-    def _timeline(self, resp) -> tuple[list, bool]:
-        room = resp.rooms.join.get(self.room_id)
-        if room is None:
-            return [], False
-        return list(room.timeline.events), bool(room.timeline.limited)
+    def _timeline(self, resp) -> tuple[list[tuple[str, object]], bool]:
+        out: list[tuple[str, object]] = []
+        limited = False
+        for rid in self.room_ids:
+            room = resp.rooms.join.get(rid)
+            if room is None:
+                continue
+            for ev in room.timeline.events:
+                out.append((rid, ev))
+            limited = limited or bool(room.timeline.limited)
+        out.sort(key=lambda pair: getattr(pair[1], "server_timestamp", 0))
+        return out, limited
 
     def _retry_decrypt(self, item):
         if not isinstance(item, MegolmEvent):
@@ -269,9 +283,9 @@ class EncryptedRoomClient:
             return item
 
     @staticmethod
-    def _as_dict(item) -> dict:
+    def _as_dict(item, room_id: str | None = None) -> dict:
         if isinstance(item, MegolmEvent):
-            return {
+            d = {
                 "type": "m.room.encrypted",
                 "event_id": item.event_id,
                 "sender": item.sender,
@@ -279,8 +293,13 @@ class EncryptedRoomClient:
                 "content": {},
                 "fuchikoma_undecryptable": True,
             }
+            if room_id:
+                d["room_id"] = room_id
+            return d
         source = dict(getattr(item, "source", {}) or {})
         source["fuchikoma_decrypted"] = bool(getattr(item, "decrypted", False))
+        if room_id:
+            source.setdefault("room_id", room_id)
         return source
 
     # --- send ------------------------------------------------------------

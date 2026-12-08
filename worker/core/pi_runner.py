@@ -161,6 +161,7 @@ def run_turn(
     source_env: dict[str, str] | None = None,
     tmp_root: str | None = None,
     turn_env: dict[str, str] | None = None,
+    session_file: Path | None = None,
 ) -> PiResult:
     source_env = dict(os.environ if source_env is None else source_env)
     if not cfg.model:
@@ -170,14 +171,15 @@ def run_turn(
     if cfg.run_as and uid_gid is None:
         return PiResult(False, "", None, f"user {cfg.run_as!r} does not exist", False, 0.0)
 
+    target_session = session_file or volume.session_file
     checkout_dir = Path(tempfile.mkdtemp(prefix="fuchikoma-session-", dir=tmp_root))
     try:
         if uid_gid:
             os.chown(checkout_dir, *uid_gid)
         os.chmod(checkout_dir, 0o700)
         local = checkout_dir / "main.jsonl"
-        if volume.session_file.exists():
-            shutil.copyfile(volume.session_file, local)
+        if target_session.exists():
+            shutil.copyfile(target_session, local)
             if uid_gid:
                 os.chown(local, *uid_gid)
             os.chmod(local, 0o600)
@@ -205,7 +207,7 @@ def run_turn(
 
         # Check the session back in even on failure: partial turns are kept.
         if local.exists() and local.stat().st_size > 0:
-            atomic_copy(local, volume.session_file, mode=0o600)
+            atomic_copy(local, target_session, mode=0o600)
 
         text = out.decode("utf-8", "replace").strip()
         stderr_tail = err.decode("utf-8", "replace").strip()[-800:]

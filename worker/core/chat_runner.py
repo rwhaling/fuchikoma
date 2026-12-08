@@ -438,6 +438,7 @@ def run_chat_turn(
     url: str = OPENROUTER_URL,
     timeout: float = DEFAULT_TIMEOUT,
     max_history: int = DEFAULT_MAX_HISTORY,
+    history_path: Path | None = None,
 ) -> PiResult:
     """Execute one direct OpenRouter chat-mode turn and persist history."""
     if not api_key:
@@ -456,7 +457,7 @@ def run_chat_turn(
     if model.startswith("openrouter/"):
         model = model[len("openrouter/") :]
 
-    history_path = volume.sessions_dir / "chat.jsonl"
+    history_path = history_path or (volume.sessions_dir / "chat.jsonl")
     history = load_chat_history(history_path)
     messages = build_messages(preset, character, history, prompt, state.user_name, max_history=max_history)
 
