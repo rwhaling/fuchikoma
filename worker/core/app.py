@@ -41,6 +41,7 @@ from .chat_runner import (
     load_character,
     load_chat_history,
     load_preset,
+    resolve_asset_name,
     run_chat_turn,
     save_chat_history,
 )
@@ -567,8 +568,8 @@ class Bot:
             presets_dir = self.volume.work_dir / "presets"
             if not cmd.args:
                 avail = list_assets(presets_dir, (".json",))
-                listing = ", ".join(avail) if avail else "(none in presets/)"
-                self.reply(event_id, f"Active preset: `{st.preset or 'none'}`\nAvailable: {listing}")
+                listing = "\n".join(f"{i}. `{n}`" for i, n in enumerate(avail, 1)) if avail else "(none in presets/)"
+                self.reply(event_id, f"Active preset: `{st.preset or 'none'}`\n{listing}")
                 return
             if cmd.args.lower() in ("clear", "none", "off"):
                 st.preset = None
@@ -576,7 +577,8 @@ class Bot:
                 self.reply(event_id, "Cleared active preset.")
                 return
             try:
-                p = load_preset(presets_dir, cmd.args)
+                resolved = resolve_asset_name(presets_dir, cmd.args, (".json",))
+                p = load_preset(presets_dir, resolved)
             except ChatError as e:
                 self.reply(event_id, f"⚠️ {e}")
                 return
@@ -588,8 +590,8 @@ class Bot:
             chars_dir = self.volume.work_dir / "characters"
             if not cmd.args:
                 avail = list_assets(chars_dir, (".json", ".png"))
-                listing = ", ".join(avail) if avail else "(none in characters/)"
-                self.reply(event_id, f"Active character: `{st.character or 'none'}`\nAvailable: {listing}")
+                listing = "\n".join(f"{i}. `{n}`" for i, n in enumerate(avail, 1)) if avail else "(none in characters/)"
+                self.reply(event_id, f"Active character: `{st.character or 'none'}`\n{listing}")
                 return
             if cmd.args.lower() in ("clear", "none", "off"):
                 st.character = None
@@ -597,11 +599,12 @@ class Bot:
                 self.reply(event_id, "Cleared active character.")
                 return
             try:
-                c = load_character(chars_dir, cmd.args)
+                resolved = resolve_asset_name(chars_dir, cmd.args, (".json", ".png"), check_char_name=True)
+                c = load_character(chars_dir, resolved)
             except ChatError as e:
                 self.reply(event_id, f"⚠️ {e}")
                 return
-            st.character = cmd.args.strip()
+            st.character = resolved
             st.save(self._chat_state_path())
             self.reply(event_id, f"✅ Active character set to **{c.name}** (`{st.character}`).")
             return

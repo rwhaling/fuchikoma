@@ -133,6 +133,47 @@ def list_assets(root: Path, exts: tuple[str, ...]) -> list[str]:
     return names
 
 
+def resolve_asset_name(root: Path, query: str, exts: tuple[str, ...], *, check_char_name: bool = False) -> str:
+    """Resolve a user query (1-based index, exact stem, or case-insensitive substring)
+    to a single asset stem inside `root`."""
+    q = query.strip()
+    if not q or "/" in q or "\\" in q or ".." in q or q.startswith("."):
+        raise ChatError(f"invalid name: {query!r}")
+    avail = list_assets(root, exts)
+    if not avail:
+        raise ChatError(f"no files found in {root.name}/")
+    # 1. 1-based numeric index from the numbered listing
+    if q.isdigit():
+        idx = int(q)
+        if 1 <= idx <= len(avail):
+            return avail[idx - 1]
+        raise ChatError(f"index {idx} out of range (1..{len(avail)})")
+    # 2. Exact stem match (case-insensitive)
+    q_stem = Path(q).stem if Path(q).suffix.lower() in exts else q
+    q_low = q_stem.lower()
+    for name in avail:
+        if name.lower() == q_low:
+            return name
+    # 3. Case-insensitive substring match on filename stem (and character card `name` if requested)
+    matches = [name for name in avail if q_low in name.lower()]
+    if check_char_name:
+        for name in avail:
+            if name in matches:
+                continue
+            try:
+                c = load_character(root, name)
+                if q_low in c.name.lower():
+                    matches.append(name)
+            except ChatError:
+                pass
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        numbered = ", ".join(f"{avail.index(m) + 1}. {m}" for m in matches[:10])
+        raise ChatError(f"multiple matches for {q!r}: {numbered} (pick by number)")
+    raise ChatError(f"not found in {root.name}/: {query!r}")
+
+
 def load_preset(presets_dir: Path, name: str) -> Preset:
     """Load either a simple JSON preset or a SillyTavern Chat Completion preset JSON."""
     path = _safe_asset(presets_dir, name, (".json",))

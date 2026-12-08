@@ -21,6 +21,7 @@ from core.chat_runner import (
     load_character,
     load_chat_history,
     load_preset,
+    resolve_asset_name,
     run_chat_turn,
 )
 from core.state import Volume
@@ -223,3 +224,22 @@ def test_bot_chat_mode_commands_markdown_html_undo_and_regen(tmp_path: Path):
     assert any("<em>Reply #1</em>" in html_b for _, _, html_b, _ in fake.formatted_sent)
     assert any("<em>Aria waves.</em>" in html_b for _, _, html_b, _ in fake.formatted_sent)
     assert any("mode: chat (preset: my_preset, char: aria" in b for _, b, _ in fake.sent)
+
+
+def test_resolve_asset_name_supports_index_substring_and_card_name(tmp_path: Path):
+    pdir = tmp_path / "presets"
+    cdir = tmp_path / "characters"
+    pdir.mkdir()
+    cdir.mkdir()
+    (pdir / "Alpha_Long_Preset_v1.json").write_text(json.dumps({"system_prompt": "A"}))
+    (pdir / "Beta_Carbon_v2_FINAL.json").write_text(json.dumps({"system_prompt": "B"}))
+    (cdir / "export_9912_final.json").write_text(json.dumps({"name": "Captain Aria"}))
+
+    assert resolve_asset_name(pdir, "2", (".json",)) == "Beta_Carbon_v2_FINAL"
+    assert resolve_asset_name(pdir, "carbon", (".json",)) == "Beta_Carbon_v2_FINAL"
+    with pytest.raises(ChatError, match="multiple matches"):
+        resolve_asset_name(pdir, "v", (".json",))
+    with pytest.raises(ChatError, match="out of range"):
+        resolve_asset_name(pdir, "9", (".json",))
+    # Matches embedded character card `name` even when filename is unrelated
+    assert resolve_asset_name(cdir, "aria", (".json", ".png"), check_char_name=True) == "export_9912_final"
