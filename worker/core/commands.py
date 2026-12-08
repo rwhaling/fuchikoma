@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-KNOWN = {"new", "status"}
+KNOWN = {"new", "status", "mode", "preset", "char", "model", "regen", "undo"}
 
 
 @dataclass(frozen=True)

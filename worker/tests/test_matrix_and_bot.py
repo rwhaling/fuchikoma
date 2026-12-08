@@ -84,7 +84,8 @@ class FakeMatrix:
 
     def __init__(self):
         self.timeline = []  # list of events
-        self.sent = []  # (room, body, txn)
+        self.sent = []
+        self.formatted_sent = []  # (room, body, txn)
         self.txns = set()
         self.typing_calls = []
         self.token = None
@@ -121,7 +122,7 @@ class FakeMatrix:
             "rooms": {"join": {ROOM: {"timeline": {"events": list(events), "limited": False}}}},
         }
 
-    def send_notice(self, room, body, txn_id=None):
+    def send_notice(self, room, body, txn_id=None, formatted_body=None):
         self._auth()
         if self.fail_send_on and self.fail_send_on in body:
             raise MatrixError(500, "M_UNKNOWN", "boom")
@@ -129,6 +130,8 @@ class FakeMatrix:
             return "$dup"
         self.txns.add(txn_id)
         self.sent.append((room, body, txn_id))
+        if formatted_body is not None:
+            self.formatted_sent.append((room, body, formatted_body, txn_id))
         return f"$sent{len(self.sent)}"
 
     def send_message(self, room, content, txn_id=None):

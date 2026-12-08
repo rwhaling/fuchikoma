@@ -274,7 +274,7 @@ class FakeE2EEClient:
             events.append(ev)
         return SyncBatch(events, resp["next_batch"], False)
 
-    def send_notice(self, room_id, body, txn_id=None):
+    def send_notice(self, room_id, body, txn_id=None, formatted_body=None):
         self.fake.token = self.token
         return self.fake.send_notice(room_id, body, txn_id)
 
