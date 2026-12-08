@@ -38,10 +38,11 @@ def q(value: str) -> str:
     return quote(value, safe="")
 
 
-def sync_filter(room_id: str, limit: int = 50) -> dict[str, Any]:
+def sync_filter(room_id: str | tuple[str, ...] | list[str], limit: int = 50) -> dict[str, Any]:
+    rooms = [room_id] if isinstance(room_id, str) else list(room_id)
     return {
         "room": {
-            "rooms": [room_id],
+            "rooms": rooms,
             "timeline": {"types": ["m.room.message"], "limit": limit},
             "state": {"types": []},
             "ephemeral": {"types": []},
@@ -193,17 +194,18 @@ class PlainTransport:
     methods, so the Bot doesn't care which one it has.
     """
 
-    def __init__(self, client: MatrixClient, room_id: str):
+    def __init__(self, client: MatrixClient, room_id: str, extra_room_ids: tuple[str, ...] = ()):
         self.client = client
         self.room_id = room_id
-        self.filter = sync_filter(room_id)
+        self.room_ids = (room_id, *(r for r in extra_room_ids if r and r != room_id))
+        self.filter = sync_filter(self.room_ids)
 
     def open(self) -> None:
         pass
 
     def sync(self, since: str | None) -> SyncBatch:
         resp = self.client.sync(since, self.filter, 0)
-        events, limited = room_messages(resp, self.room_id)
+        events, limited = room_messages(resp, self.room_ids)
         return SyncBatch(events, resp.get("next_batch"), limited)
 
     def send_notice(
@@ -262,13 +264,29 @@ def _jpeg_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def room_messages(sync_response: dict, room_id: str) -> tuple[list[dict], bool]:
-    """Timeline events for one room from a sync response, plus the `limited` flag."""
-    room = sync_response.get("rooms", {}).get("join", {}).get(room_id)
-    if not room:
-        return [], False
-    timeline = room.get("timeline", {})
-    return list(timeline.get("events", [])), bool(timeline.get("limited"))
+def room_messages(sync_response: dict, room_id: str | tuple[str, ...] | list[str]) -> tuple[list[dict], bool]:
+    """Timeline events for one or more rooms from a sync response."""
+    if isinstance(room_id, str):
+        room = sync_response.get("rooms", {}).get("join", {}).get(room_id)
+        if not room:
+            return [], False
+        timeline = room.get("timeline", {})
+        return list(timeline.get("events", [])), bool(timeline.get("limited"))
+    joined = sync_response.get("rooms", {}).get("join", {})
+    events: list[dict] = []
+    limited = False
+    for rid in room_id:
+        room = joined.get(rid)
+        if not room:
+            continue
+        timeline = room.get("timeline", {})
+        for ev in timeline.get("events", []):
+            tagged = dict(ev)
+            tagged.setdefault("room_id", rid)
+            events.append(tagged)
+        limited = limited or bool(timeline.get("limited"))
+    events.sort(key=lambda e: e.get("origin_server_ts", 0))
+    return events, limited
 
 
 def _retry_after_seconds(resp) -> float:

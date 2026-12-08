@@ -84,6 +84,7 @@ TEMPLATE_AGENTS_MD = Path(__file__).resolve().parent.parent / "templates" / "AGE
 class Settings:
     homeserver: str = "https://matrix-client.matrix.org"
     room_id: str = ""
+    extra_room_ids: tuple[str, ...] = ()
     human_users: tuple[str, ...] = ()
     bot_user: str = ""
     device_id: str = "pi-runpod-worker"
@@ -126,9 +127,18 @@ class Settings:
                 raise ConfigError(
                     "MATRIX_CRYPTO_STORE_PASSPHRASE is required when IMAGE_OUTPUTS_DIR is set with MATRIX_E2EE=1"
                 )
+        primary_room = env["MATRIX_ROOM_ID"].strip()
+        extra_rooms = tuple(
+            dict.fromkeys(
+                r.strip()
+                for r in env.get("MATRIX_ROOM_IDS", "").split(",")
+                if r.strip() and r.strip() != primary_room
+            )
+        )
         return cls(
             homeserver=env.get("MATRIX_HOMESERVER", cls.homeserver),
-            room_id=env["MATRIX_ROOM_ID"].strip(),
+            room_id=primary_room,
+            extra_room_ids=extra_rooms,
             human_users=humans,
             bot_user=env["MATRIX_BOT_USER"].strip(),
             device_id=env.get("MATRIX_DEVICE_ID", cls.device_id),
@@ -220,11 +230,13 @@ class Bot:
         # pi_runner.TURN_ENV_ALLOWED). Injected pi_turn fakes can read it too.
         self.turn_env: dict[str, str] = {}
         self.pi_turn = pi_turn or (
-            lambda vol, prompt: run_turn(vol, prompt, self.s.pi, self.env, turn_env=self.turn_env)
+            lambda vol, prompt, session_file=None: run_turn(
+                vol, prompt, self.s.pi, self.env, turn_env=self.turn_env, session_file=session_file
+            )
         )
         self.chat_turn = chat_turn or (
-            lambda vol, prompt, st: run_chat_turn(
-                vol, prompt, st, self.s.pi.model, self.env.get("OPENROUTER_API_KEY", "")
+            lambda vol, prompt, st, history_path=None: run_chat_turn(
+                vol, prompt, st, self.s.pi.model, self.env.get("OPENROUTER_API_KEY", ""), history_path=history_path
             )
         )
         self.stats = {"handled": 0, "pi_turns": 0, "syncs": 0, "errors": []}
@@ -317,7 +329,7 @@ class Bot:
                 self._open_e2ee()
             else:
                 self.pick_token()
-                self.transport = PlainTransport(self.client, self.s.room_id)
+                self.transport = PlainTransport(self.client, self.s.room_id, extra_room_ids=self.s.extra_room_ids)
             self.ensure_pusher()
             self._sync_rounds()
             return {"status": "ok", "reason": reason, **self.stats}
@@ -350,7 +362,7 @@ class Bot:
             self.stats["store_restored_from"] = res.source
         self.pick_token()
         factory = self.e2ee_client_factory or _default_e2ee_client
-        self.transport = factory(
+        factory_kwargs = dict(
             homeserver=self.s.homeserver,
             user_id=self.s.bot_user,
             device_id=self.auth.get_device_id(),
@@ -360,6 +372,9 @@ class Bot:
             human_users=self.s.human_users,
             recovery=self.s.recovery_key,
         )
+        if self.s.extra_room_ids:
+            factory_kwargs["extra_room_ids"] = self.s.extra_room_ids
+        self.transport = factory(**factory_kwargs)
         self.transport.open()
 
     def _flush_store(self) -> None:
@@ -431,41 +446,44 @@ class Bot:
 
     def _handle(self, ev: dict) -> None:
         event_id = ev["event_id"]
+        room_id = ev.get("room_id") or self.s.room_id
         if ev.get("fuchikoma_undecryptable"):
             log(f"could not decrypt {event_id}")
             self.stats.setdefault("undecryptable", 0)
             self.stats["undecryptable"] += 1
-            self.reply(event_id, UNDECRYPTABLE_NOTICE)
+            self.reply(event_id, UNDECRYPTABLE_NOTICE, room_id=room_id)
             return
         body = ev["content"]["body"]
         cmd = commands.parse(body)
         if cmd:
-            self._handle_command(event_id, cmd)
+            self._handle_command(event_id, cmd, room_id)
             return
 
-        chat_state = self._load_chat_state()
+        chat_state = self._load_chat_state(room_id)
         if chat_state.mode == "chat":
-            log(f"chat turn for {event_id} ({len(body)} chars)")
+            log(f"chat turn for {event_id} in {room_id} ({len(body)} chars)")
             self.stats["chat_turns"] = self.stats.get("chat_turns", 0) + 1
-            with Typing(lambda on: self.call(self.client.typing, self.s.room_id, self.s.bot_user, on), self.s.typing_refresh):
-                result = self.chat_turn(self.volume, body, chat_state)
+            hist_path = self._chat_history_path(room_id)
+            with Typing(lambda on: self.call(self.client.typing, room_id, self.s.bot_user, on), self.s.typing_refresh):
+                result = self._run_chat(body, chat_state, hist_path)
             if not result.ok:
                 self.stats["errors"].append({"event_id": event_id, "exit": result.exit_code, "timed_out": result.timed_out})
-            self.reply(event_id, format_chat_reply(result))
+            self.reply(event_id, format_chat_reply(result), room_id=room_id)
             return
 
-        log(f"pi turn for {event_id} ({len(body)} chars)")
+        log(f"pi turn for {event_id} in {room_id} ({len(body)} chars)")
         self.stats["pi_turns"] += 1
+        session_file = self._pi_session_path(room_id)
         broker = self._image_broker()
-        with Typing(lambda on: self.call(self.client.typing, self.s.room_id, self.s.bot_user, on), self.s.typing_refresh):
+        with Typing(lambda on: self.call(self.client.typing, room_id, self.s.bot_user, on), self.s.typing_refresh):
             if broker is None:
-                result = self.pi_turn(self.volume, body)
+                result = self._run_pi(body, session_file)
             else:
                 pi_ids = _lookup_user(self.s.pi.run_as) if self.s.pi.run_as else None
                 with ImageSocket(broker, pi_ids, tmp_root=self.tmp_root) as sock:
                     self.turn_env = sock.env
                     try:
-                        result = self.pi_turn(self.volume, body)
+                        result = self._run_pi(body, session_file)
                     finally:
                         self.turn_env = {}
         if not result.ok:
@@ -474,9 +492,21 @@ class Bot:
         if broker is not None and broker.summary():
             text = f"{text}\n\n{broker.summary()}"
             self.stats["image_jobs"] = self.stats.get("image_jobs", 0) + broker.turn_jobs
-        self.reply(event_id, text)
+        self.reply(event_id, text, room_id=room_id)
         if broker is not None:
-            self._post_images(event_id, broker)
+            self._post_images(event_id, broker, room_id=room_id)
+
+    def _run_pi(self, body: str, session_file: Path) -> PiResult:
+        try:
+            return self.pi_turn(self.volume, body, session_file=session_file)
+        except TypeError:
+            return self.pi_turn(self.volume, body)
+
+    def _run_chat(self, body: str, state: ChatState, history_path: Path) -> PiResult:
+        try:
+            return self.chat_turn(self.volume, body, state, history_path=history_path)
+        except TypeError:
+            return self.chat_turn(self.volume, body, state)
 
     # --- images ----------------------------------------------------------
 
@@ -488,120 +518,160 @@ class Bot:
         prefix = "fk-" + time.strftime("%Y%m%dT%H%M%S", time.gmtime(self.now()))
         return ImageBroker(settings, factory(settings), self.image_ledger, prefix)
 
-    def _post_images(self, event_id: str, broker: ImageBroker) -> None:
+    def _post_images(self, event_id: str, broker: ImageBroker, room_id: str | None = None) -> None:
         """Images go out after the text reply, each as its own m.image, waiting
         `delay_before` between them when Pi asked for paced posting (the GPU
         worker is already done by then; only this CPU job waits). A failed
         upload gets a short notice instead of failing the job: a retried job
         would run Pi (and the GPU) again."""
+        target_room = room_id or self.s.room_id
         for i, img in enumerate(broker.to_post):
             if i and img.delay_before > 0:
                 self.sleep(img.delay_before)
             try:
-                self.call(self.transport.send_image, self.s.room_id, img.data, img.mime, img.name, f"{event_id}-img{i}")
+                self.call(self.transport.send_image, target_room, img.data, img.mime, img.name, f"{event_id}-img{i}")
                 self.stats["images_posted"] = self.stats.get("images_posted", 0) + 1
             except MatrixError as e:
                 log(f"image post failed: {e.status} {e.errcode}")
-                self.reply(f"{event_id}-imgerr{i}", f"⚠️ Couldn't post {img.name}: {self.scrub(str(e))[:200]}")
+                self.reply(f"{event_id}-imgerr{i}", f"⚠️ Couldn't post {img.name}: {self.scrub(str(e))[:200]}", room_id=target_room)
 
     # --- chat mode & commands --------------------------------------------
 
-    def _chat_state_path(self) -> Path:
-        return self.volume.sessions_dir / "chat_state.json"
+    def _all_rooms(self) -> tuple[str, ...]:
+        return (self.s.room_id, *self.s.extra_room_ids)
 
-    def _chat_history_path(self) -> Path:
-        return self.volume.sessions_dir / "chat.jsonl"
+    def _room_dir(self, room_id: str | None = None) -> Path:
+        rid = room_id or self.s.room_id
+        return self.volume.room_sessions_dir(rid, self.s.room_id)
 
-    def _load_chat_state(self) -> ChatState:
-        return ChatState.load(self._chat_state_path())
+    def _pi_session_path(self, room_id: str | None = None) -> Path:
+        return self._room_dir(room_id) / "main.jsonl"
 
-    def _archive_chat_history(self) -> Path | None:
-        src = self._chat_history_path()
+    def _chat_state_path(self, room_id: str | None = None) -> Path:
+        return self._room_dir(room_id) / "chat_state.json"
+
+    def _chat_history_path(self, room_id: str | None = None) -> Path:
+        return self._room_dir(room_id) / "chat.jsonl"
+
+    def _load_chat_state(self, room_id: str | None = None) -> ChatState:
+        rid = room_id or self.s.room_id
+        path = self._chat_state_path(rid)
+        if not path.exists():
+            # Primary room defaults to Pi coding-agent mode; secondary rooms default to chat mode.
+            return ChatState(mode="pi" if rid == self.s.room_id else "chat")
+        return ChatState.load(path)
+
+    def _archive_room_file(self, src: Path, prefix: str, room_id: str) -> Path | None:
         if not src.exists() or src.stat().st_size == 0:
             return None
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.now()))
-        self.volume.archive_dir.mkdir(parents=True, exist_ok=True)
-        dst = self.volume.archive_dir / f"chat-{stamp}.jsonl"
+        arch_dir = self._room_dir(room_id) / "archive"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        dst = arch_dir / f"{prefix}-{stamp}.jsonl"
         n = 2
         while dst.exists():
-            dst = self.volume.archive_dir / f"chat-{stamp}-{n}.jsonl"
+            dst = arch_dir / f"{prefix}-{stamp}-{n}.jsonl"
             n += 1
         os.replace(src, dst)
         return dst
 
-    def _handle_command(self, event_id: str, cmd: commands.Command) -> None:
-        st = self._load_chat_state()
+    def _archive_chat_history(self, room_id: str | None = None) -> Path | None:
+        rid = room_id or self.s.room_id
+        return self._archive_room_file(self._chat_history_path(rid), "chat", rid)
+
+    def _rooms_summary(self) -> str:
+        lines = ["🏠 Configured rooms"]
+        for i, rid in enumerate(self._all_rooms(), 1):
+            st = self._load_chat_state(rid)
+            role = "primary" if rid == self.s.room_id else "extra"
+            if st.mode == "chat":
+                n_msg = len(load_chat_history(self._chat_history_path(rid)))
+                lines.append(f"{i}. `{rid}` ({role}) — chat | preset: `{st.preset or 'none'}` | char: `{st.character or 'none'}` | {n_msg} msgs")
+            else:
+                lines.append(f"{i}. `{rid}` ({role}) — pi")
+        return "\n".join(lines)
+
+    def _handle_command(self, event_id: str, cmd: commands.Command, room_id: str | None = None) -> None:
+        rid = room_id or self.s.room_id
+        st = self._load_chat_state(rid)
         if cmd.name == "status":
-            self.reply(event_id, self.status_text())
+            self.reply(event_id, self.status_text(rid), room_id=rid)
+            return
+        if cmd.name == "rooms":
+            self.reply(event_id, self._rooms_summary(), room_id=rid)
             return
         if cmd.name == "new":
             if st.mode == "chat":
-                archived = self._archive_chat_history()
+                archived = self._archive_chat_history(rid)
                 msg = f"🆕 New chat session started. Archived previous as {archived.name}." if archived else "🆕 New chat session started."
                 if st.character:
                     try:
                         char = load_character(self.volume.work_dir / "characters", st.character, boundary=self.volume.work_dir)
                         if char.first_mes:
                             greeting = char.first_mes.replace("{{char}}", char.name).replace("{{user}}", st.user_name)
-                            save_chat_history(self._chat_history_path(), [{"role": "assistant", "content": greeting}])
+                            save_chat_history(self._chat_history_path(rid), [{"role": "assistant", "content": greeting}])
                             msg = f"{msg}\n\n{greeting}"
                     except ChatError:
                         pass
-                self.reply(event_id, msg)
+                self.reply(event_id, msg, room_id=rid)
             else:
-                archived = self.volume.archive_session(self.now())
+                archived = (
+                    self.volume.archive_session(self.now())
+                    if rid == self.s.room_id
+                    else self._archive_room_file(self._pi_session_path(rid), "main", rid)
+                )
                 msg = f"🆕 New session started. Archived previous as {archived.name}." if archived else "🆕 New session started (there was no previous session)."
-                self.reply(event_id, msg)
+                self.reply(event_id, msg, room_id=rid)
             return
         if cmd.name == "mode":
             arg = cmd.args.strip().lower()
             if not arg:
-                self.reply(event_id, f"Current mode: `{st.mode}` (use `!mode pi` or `!mode chat`).")
+                self.reply(event_id, f"Current mode: `{st.mode}` (use `!mode pi` or `!mode chat`).", room_id=rid)
                 return
             if arg not in ("pi", "chat"):
-                self.reply(event_id, "Usage: `!mode pi` or `!mode chat`.")
+                self.reply(event_id, "Usage: `!mode pi` or `!mode chat`.", room_id=rid)
                 return
             st.mode = arg
-            st.save(self._chat_state_path())
+            st.save(self._chat_state_path(rid))
             if arg == "chat":
                 detail = f"preset={st.preset or 'none'}, char={st.character or 'none'}, model={st.model or self.s.pi.model or 'unset'}"
-                self.reply(event_id, f"💬 Switched to **chat** mode ({detail}). Presets live in `presets/`, characters in `characters/`.")
+                self.reply(event_id, f"💬 Switched to **chat** mode ({detail}). Presets live in `presets/`, characters in `characters/`.", room_id=rid)
             else:
-                self.reply(event_id, "🛠 Switched to **pi** coding-agent mode.")
+                self.reply(event_id, "🛠 Switched to **pi** coding-agent mode.", room_id=rid)
             return
         if cmd.name == "preset":
             presets_dir = self.volume.work_dir / "presets"
             if not cmd.args:
                 avail = list_assets(presets_dir, (".json",), boundary=self.volume.work_dir)
                 listing = "\n".join(f"{i}. `{n}`" for i, n in enumerate(avail, 1)) if avail else "(none in presets/)"
-                self.reply(event_id, f"Active preset: `{st.preset or 'none'}`\n{listing}")
+                self.reply(event_id, f"Active preset: `{st.preset or 'none'}`\n{listing}", room_id=rid)
                 return
             if cmd.args.lower() in ("clear", "none", "off"):
                 st.preset = None
-                st.save(self._chat_state_path())
-                self.reply(event_id, "Cleared active preset.")
+                st.save(self._chat_state_path(rid))
+                self.reply(event_id, "Cleared active preset.", room_id=rid)
                 return
             try:
                 resolved = resolve_asset_name(presets_dir, cmd.args, (".json",), boundary=self.volume.work_dir)
                 p = load_preset(presets_dir, resolved, boundary=self.volume.work_dir)
             except ChatError as e:
-                self.reply(event_id, f"⚠️ {e}")
+                self.reply(event_id, f"⚠️ {e}", room_id=rid)
                 return
             st.preset = p.name
-            st.save(self._chat_state_path())
-            self.reply(event_id, f"✅ Active preset set to `{p.name}`" + (f" (model: `{p.model}`)" if p.model else "") + ".")
+            st.save(self._chat_state_path(rid))
+            self.reply(event_id, f"✅ Active preset set to `{p.name}`" + (f" (model: `{p.model}`)" if p.model else "") + ".", room_id=rid)
             return
         if cmd.name == "char":
             chars_dir = self.volume.work_dir / "characters"
             if not cmd.args:
                 avail = list_assets(chars_dir, (".json", ".png"), boundary=self.volume.work_dir)
                 listing = "\n".join(f"{i}. `{n}`" for i, n in enumerate(avail, 1)) if avail else "(none in characters/)"
-                self.reply(event_id, f"Active character: `{st.character or 'none'}`\n{listing}")
+                self.reply(event_id, f"Active character: `{st.character or 'none'}`\n{listing}", room_id=rid)
                 return
             if cmd.args.lower() in ("clear", "none", "off"):
                 st.character = None
-                st.save(self._chat_state_path())
-                self.reply(event_id, "Cleared active character.")
+                st.save(self._chat_state_path(rid))
+                self.reply(event_id, "Cleared active character.", room_id=rid)
                 return
             try:
                 resolved = resolve_asset_name(
@@ -609,85 +679,93 @@ class Bot:
                 )
                 c = load_character(chars_dir, resolved, boundary=self.volume.work_dir)
             except ChatError as e:
-                self.reply(event_id, f"⚠️ {e}")
+                self.reply(event_id, f"⚠️ {e}", room_id=rid)
                 return
             st.character = resolved
-            st.save(self._chat_state_path())
-            self.reply(event_id, f"✅ Active character set to **{c.name}** (`{st.character}`).")
+            st.save(self._chat_state_path(rid))
+            self.reply(event_id, f"✅ Active character set to **{c.name}** (`{st.character}`).", room_id=rid)
             return
         if cmd.name == "model":
             if not cmd.args:
                 eff = st.model or self.s.pi.model or "(unset)"
-                self.reply(event_id, f"Chat model override: `{st.model or 'none'}` (effective: `{eff}`).")
+                self.reply(event_id, f"Chat model override: `{st.model or 'none'}` (effective: `{eff}`).", room_id=rid)
                 return
             if cmd.args.lower() in ("clear", "none", "default"):
                 st.model = None
-                st.save(self._chat_state_path())
-                self.reply(event_id, f"Cleared chat model override (back to `{self.s.pi.model or 'unset'}`).")
+                st.save(self._chat_state_path(rid))
+                self.reply(event_id, f"Cleared chat model override (back to `{self.s.pi.model or 'unset'}`).", room_id=rid)
                 return
             st.model = cmd.args.strip()
-            st.save(self._chat_state_path())
-            self.reply(event_id, f"✅ Chat model override set to `{st.model}`.")
+            st.save(self._chat_state_path(rid))
+            self.reply(event_id, f"✅ Chat model override set to `{st.model}`.", room_id=rid)
             return
         if cmd.name == "undo":
             if st.mode != "chat":
-                self.reply(event_id, "`!undo` is only available in chat mode (`!mode chat`).")
+                self.reply(event_id, "`!undo` is only available in chat mode (`!mode chat`).", room_id=rid)
                 return
-            hist = load_chat_history(self._chat_history_path())
+            hist_path = self._chat_history_path(rid)
+            hist = load_chat_history(hist_path)
             if not hist:
-                self.reply(event_id, "Nothing to undo.")
+                self.reply(event_id, "Nothing to undo.", room_id=rid)
                 return
             if hist[-1]["role"] == "assistant":
                 hist.pop()
             if hist and hist[-1]["role"] == "user":
                 hist.pop()
-            save_chat_history(self._chat_history_path(), hist)
-            self.reply(event_id, f"↩️ Removed the last turn ({len(hist)} messages left).")
+            save_chat_history(hist_path, hist)
+            self.reply(event_id, f"↩️ Removed the last turn ({len(hist)} messages left).", room_id=rid)
             return
         if cmd.name == "regen":
             if st.mode != "chat":
-                self.reply(event_id, "`!regen` is only available in chat mode (`!mode chat`).")
+                self.reply(event_id, "`!regen` is only available in chat mode (`!mode chat`).", room_id=rid)
                 return
-            orig_hist = load_chat_history(self._chat_history_path())
+            hist_path = self._chat_history_path(rid)
+            orig_hist = load_chat_history(hist_path)
             hist = list(orig_hist)
             if hist and hist[-1]["role"] == "assistant":
                 hist.pop()
             if not hist or hist[-1]["role"] != "user":
-                self.reply(event_id, "No previous user message to regenerate.")
+                self.reply(event_id, "No previous user message to regenerate.", room_id=rid)
                 return
             last_user = hist.pop()["content"]
-            save_chat_history(self._chat_history_path(), hist)
-            with Typing(lambda on: self.call(self.client.typing, self.s.room_id, self.s.bot_user, on), self.s.typing_refresh):
-                result = self.chat_turn(self.volume, last_user, st)
+            save_chat_history(hist_path, hist)
+            with Typing(lambda on: self.call(self.client.typing, rid, self.s.bot_user, on), self.s.typing_refresh):
+                result = self._run_chat(last_user, st, hist_path)
             if not result.ok:
                 # Restore original history so a transient error never drops the user's last message.
-                save_chat_history(self._chat_history_path(), orig_hist)
+                save_chat_history(hist_path, orig_hist)
                 self.stats["errors"].append({"event_id": event_id, "exit": result.exit_code, "timed_out": result.timed_out})
-            self.reply(event_id, format_chat_reply(result))
+            self.reply(event_id, format_chat_reply(result), room_id=rid)
             return
 
-    def reply(self, event_id: str, text: str) -> None:
+    def reply(self, event_id: str, text: str, room_id: str | None = None) -> None:
+        target_room = room_id or self.s.room_id
         parts = commands.split_message(self.scrub(text), self.s.reply_limit)
         for i, part in enumerate(parts):
             if len(parts) > 1:
                 part = f"{part}\n\n({i + 1}/{len(parts)})"
             html_body = markdown_to_html(part)
-            self.call(self.transport.send_notice, self.s.room_id, part, f"{event_id}-{i}", html_body)
+            self.call(self.transport.send_notice, target_room, part, f"{event_id}-{i}", html_body)
 
-    def status_text(self) -> str:
+    def status_text(self, room_id: str | None = None) -> str:
+        rid = room_id or self.s.room_id
         v = self.volume
         lines = ["📟 fuchikoma status"]
-        if v.session_file.exists():
-            st = v.session_file.stat()
-            with open(v.session_file, "rb") as f:
+        if len(self._all_rooms()) > 1:
+            lines.append(f"• rooms: {len(self._all_rooms())} configured (this room: {rid})")
+        sess_file = self._pi_session_path(rid)
+        if sess_file.exists():
+            st_stat = sess_file.stat()
+            with open(sess_file, "rb") as f:
                 entries = sum(1 for _ in f)
-            age = self.now() - st.st_mtime
-            lines.append(f"• session: main.jsonl, {entries} entries, {st.st_size / 1024:.0f} KiB, last turn {_ago(age)}")
+            age = self.now() - st_stat.st_mtime
+            lines.append(f"• session: main.jsonl, {entries} entries, {st_stat.st_size / 1024:.0f} KiB, last turn {_ago(age)}")
         else:
             lines.append("• session: none yet (next message starts one)")
-        archived = len(list(v.archive_dir.glob("*.jsonl"))) if v.archive_dir.exists() else 0
+        arch_dir = self._room_dir(rid) / "archive"
+        archived = len(list(arch_dir.glob("*.jsonl"))) if arch_dir.exists() else 0
         lines.append(f"• archived sessions: {archived}")
-        st = self._load_chat_state()
+        st = self._load_chat_state(rid)
         if st.mode == "chat":
             lines.append(f"• mode: chat (preset: {st.preset or 'none'}, char: {st.character or 'none'}, model: {st.model or self.s.pi.model or 'unset'})")
         else:

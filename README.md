@@ -114,7 +114,8 @@ them as `{{ RUNPOD_SECRET_<name> }}`.
 | `RELAY_PUSH_URL` | yes | `https://fuchikoma-relay.<subdomain>.workers.dev/_matrix/push/v1/notify`; the worker registers the pusher itself |
 | `PI_THINKING` | no | `off`…`max` |
 | `PI_TIMEOUT_SECONDS` | no | Default 1200 (20 min), inside the 30-min execution timeout |
-| `MATRIX_ROOM_ID` | yes | The private room, e.g. `!abc…` (no default) |
+| `MATRIX_ROOM_ID` | yes | The primary private room, e.g. `!abc…` (no default; defaults to `pi` mode) |
+| `MATRIX_ROOM_IDS` | no | Optional comma-separated extra room IDs (each gets its own isolated session under `sessions/rooms/<slug>/` and defaults to `chat` mode; view with `!rooms`) |
 | `MATRIX_HUMAN_USERS` | yes | Comma-separated user IDs the bot answers (no default) |
 | `MATRIX_BOT_USER` | yes | The bot's user ID (no default) |
 | `MATRIX_HOMESERVER`, `MATRIX_DEVICE_ID`, `MATRIX_DEVICE_DISPLAY_NAME` | no | Default `https://matrix-client.matrix.org`, `pi-runpod-worker`, `pi-runpod-worker` |

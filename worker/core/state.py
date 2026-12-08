@@ -16,6 +16,7 @@ Layout:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -25,6 +26,11 @@ from pathlib import Path
 
 HANDLED_IDS_KEEP = 500
 LOCK_EXPIRY_SECONDS = 32 * 60
+
+
+def room_slug(room_id: str) -> str:
+    """Stable filesystem-safe slug for a Matrix room ID."""
+    return hashlib.sha256(room_id.encode("utf-8")).hexdigest()[:16]
 
 
 def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
@@ -148,6 +154,18 @@ class Volume:
     @property
     def archive_dir(self) -> Path:
         return self.sessions_dir / "archive"
+
+    def room_sessions_dir(self, room_id: str, primary_room_id: str) -> Path:
+        """Primary room keeps sessions/ directly (zero migration); extra rooms live under sessions/rooms/<slug>/."""
+        if room_id == primary_room_id:
+            return self.sessions_dir
+        d = self.sessions_dir / "rooms" / room_slug(room_id)
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+        return d
 
     @property
     def session_file(self) -> Path:
