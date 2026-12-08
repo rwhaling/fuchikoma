@@ -123,8 +123,14 @@ class MatrixClient:
             params["since"] = since
         return self._request("GET", "/sync", params=params)
 
-    def send_notice(self, room_id: str, body: str, txn_id: str | None = None) -> str:
-        return self.send_message(room_id, {"msgtype": "m.notice", "body": body}, txn_id)
+    def send_notice(
+        self, room_id: str, body: str, txn_id: str | None = None, formatted_body: str | None = None
+    ) -> str:
+        content: dict[str, Any] = {"msgtype": "m.notice", "body": body}
+        if formatted_body:
+            content["format"] = "org.matrix.custom.html"
+            content["formatted_body"] = formatted_body
+        return self.send_message(room_id, content, txn_id)
 
     def send_message(self, room_id: str, content: dict, txn_id: str | None = None) -> str:
         txn = q(txn_id or uuid.uuid4().hex)
@@ -200,8 +206,10 @@ class PlainTransport:
         events, limited = room_messages(resp, self.room_id)
         return SyncBatch(events, resp.get("next_batch"), limited)
 
-    def send_notice(self, room_id: str, body: str, txn_id: str | None = None) -> str:
-        return self.client.send_notice(room_id, body, txn_id)
+    def send_notice(
+        self, room_id: str, body: str, txn_id: str | None = None, formatted_body: str | None = None
+    ) -> str:
+        return self.client.send_notice(room_id, body, txn_id, formatted_body=formatted_body)
 
     def send_image(self, room_id: str, data: bytes, mime: str, filename: str, txn_id: str | None = None) -> str:
         uri = self.client.upload(data, mime, filename)

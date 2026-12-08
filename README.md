@@ -17,9 +17,13 @@ You (Element)                matrix.org                 Cloudflare Worker       
   every 12 h sends a `keepalive` job so the idle endpoint isn't scaled away.
   The job also answers any message whose push was lost.
 - **worker/** is the Runpod image. Each job takes the lock, syncs the room
-  since the last position, and answers every new `m.text` from you. Two
-  commands are handled locally: `!new` starts a fresh session and `!status`
-  reports worker info. Everything else is one Pi turn, replied as `m.notice`.
+  since the last position, and answers every new `m.text` from you. Built-in
+  commands (`!new`, `!status`, `!mode pi|chat`, `!preset`, `!char`, `!model`,
+  `!regen`, `!undo`) are handled locally. In `pi` mode (default), messages run
+  a Pi coding-agent turn; in `chat` mode, messages call OpenRouter directly
+  using SillyTavern-compatible JSON presets (`work/main/presets/`) and V2
+  character cards (`work/main/characters/`). Replies with Markdown are rendered
+  as Matrix `org.matrix.custom.html` for clean formatting in Element.
 - **docs/architecture.md** maps every component, the message path, trust
   boundaries and which secrets each part holds.
 - **docs/agent-bootstrap.md** walks through using a local coding agent (Pi or
@@ -63,6 +67,8 @@ worker/
   core/crypto_store.py       sealed store archive on the volume, rotating backups
   core/recovery_key.py       MATRIX_BOT_RECOVERY_KEY format
   core/images.py             root-side image broker (Unix socket, caps, local browse)
+  core/formatting.py         safe Markdown-to-HTML renderer (org.matrix.custom.html)
+  core/chat_runner.py        direct OpenRouter preset/character chat mode (!mode chat)
   adapters/matrix_plain.py   tiny Matrix C-S client (sync, send, typing, login, pushers)
   adapters/matrix_e2ee.py    encrypted room via mindroom-nio (vodozemac)
   tools/e2ee_bootstrap.py    one-time: create the bot's cross-signing identity

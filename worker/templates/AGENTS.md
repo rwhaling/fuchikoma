@@ -70,14 +70,26 @@ and one `fetch-batch` per page.
 - End your reply with one line saying where they are, e.g. "Showing 1–5 of 80
   matching *_v2.png — reply 'next' for more."
 
+## Chat mode (presets & characters)
+
+The user can switch this room between coding-agent mode (`!mode pi`) and
+direct OpenRouter chat mode (`!mode chat`). In your working directory:
+- `presets/*.json` holds chat presets (simple JSON or SillyTavern exports).
+- `characters/*.{json,png}` holds V1/V2 character cards.
+
+You can inspect, summarize, rename, create, or edit files in `presets/` and
+`characters/` when asked, and tell the user which `!preset <num|name>`,
+`!char <num|name>`, `!model <id>`, and `!mode chat` commands to send (you
+cannot switch modes yourself).
+
 ## Replying
 
 - **Only your final message reaches the chat.** Text you write before or
   between tool calls is not sent. If the user asked for a list, a summary or
   an answer, put it in the message after your last tool call.
 - Write for a phone screen: short paragraphs, lead with the answer.
-- The room shows plain text. Markdown renders as raw characters, so keep it
-  light: short code blocks are fine, avoid tables and nested lists.
+- Basic Markdown (bold, italics, inline/fenced code, lists, blockquotes,
+  headings) is rendered in Element; keep formatting light and avoid tables.
 - Very long replies are split into several messages; prefer summaries and
   write large outputs to files in the working directory instead, then say
   where they are.

@@ -34,6 +34,19 @@ from adapters.matrix_plain import (
 )
 
 from . import commands
+from .chat_runner import (
+    ChatError,
+    ChatState,
+    format_chat_reply,
+    list_assets,
+    load_character,
+    load_chat_history,
+    load_preset,
+    resolve_asset_name,
+    run_chat_turn,
+    save_chat_history,
+)
+from .formatting import markdown_to_html
 from .images import ImageBroker, ImageSettings, ImageSocket, RunpodEndpoint, UsageLedger, status_line
 from .pi_runner import PiConfig, PiResult, _lookup_user, format_reply, install_agents_md, run_turn
 from .recovery_key import RecoveryKey, RecoveryKeyError
@@ -194,6 +207,7 @@ class Bot:
         tmp_root: str | None = None,
         image_endpoint_factory: Callable[[ImageSettings], object] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        chat_turn: Callable[[Volume, str, ChatState], PiResult] | None = None,
     ):
         self.s = settings
         self.env = env
@@ -207,6 +221,11 @@ class Bot:
         self.turn_env: dict[str, str] = {}
         self.pi_turn = pi_turn or (
             lambda vol, prompt: run_turn(vol, prompt, self.s.pi, self.env, turn_env=self.turn_env)
+        )
+        self.chat_turn = chat_turn or (
+            lambda vol, prompt, st: run_chat_turn(
+                vol, prompt, st, self.s.pi.model, self.env.get("OPENROUTER_API_KEY", "")
+            )
         )
         self.stats = {"handled": 0, "pi_turns": 0, "syncs": 0, "errors": []}
         # Plain mode keeps token/device/next_batch in matrix/; encrypted mode
@@ -420,13 +439,19 @@ class Bot:
             return
         body = ev["content"]["body"]
         cmd = commands.parse(body)
-        if cmd and cmd.name == "new":
-            archived = self.volume.archive_session(self.now())
-            msg = f"🆕 New session started. Archived previous as {archived.name}." if archived else "🆕 New session started (there was no previous session)."
-            self.reply(event_id, msg)
+        if cmd:
+            self._handle_command(event_id, cmd)
             return
-        if cmd and cmd.name == "status":
-            self.reply(event_id, self.status_text())
+
+        chat_state = self._load_chat_state()
+        if chat_state.mode == "chat":
+            log(f"chat turn for {event_id} ({len(body)} chars)")
+            self.stats["chat_turns"] = self.stats.get("chat_turns", 0) + 1
+            with Typing(lambda on: self.call(self.client.typing, self.s.room_id, self.s.bot_user, on), self.s.typing_refresh):
+                result = self.chat_turn(self.volume, body, chat_state)
+            if not result.ok:
+                self.stats["errors"].append({"event_id": event_id, "exit": result.exit_code, "timed_out": result.timed_out})
+            self.reply(event_id, format_chat_reply(result))
             return
 
         log(f"pi turn for {event_id} ({len(body)} chars)")
@@ -479,12 +504,175 @@ class Bot:
                 log(f"image post failed: {e.status} {e.errcode}")
                 self.reply(f"{event_id}-imgerr{i}", f"⚠️ Couldn't post {img.name}: {self.scrub(str(e))[:200]}")
 
+    # --- chat mode & commands --------------------------------------------
+
+    def _chat_state_path(self) -> Path:
+        return self.volume.sessions_dir / "chat_state.json"
+
+    def _chat_history_path(self) -> Path:
+        return self.volume.sessions_dir / "chat.jsonl"
+
+    def _load_chat_state(self) -> ChatState:
+        return ChatState.load(self._chat_state_path())
+
+    def _archive_chat_history(self) -> Path | None:
+        src = self._chat_history_path()
+        if not src.exists() or src.stat().st_size == 0:
+            return None
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.now()))
+        self.volume.archive_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.volume.archive_dir / f"chat-{stamp}.jsonl"
+        n = 2
+        while dst.exists():
+            dst = self.volume.archive_dir / f"chat-{stamp}-{n}.jsonl"
+            n += 1
+        os.replace(src, dst)
+        return dst
+
+    def _handle_command(self, event_id: str, cmd: commands.Command) -> None:
+        st = self._load_chat_state()
+        if cmd.name == "status":
+            self.reply(event_id, self.status_text())
+            return
+        if cmd.name == "new":
+            if st.mode == "chat":
+                archived = self._archive_chat_history()
+                msg = f"🆕 New chat session started. Archived previous as {archived.name}." if archived else "🆕 New chat session started."
+                if st.character:
+                    try:
+                        char = load_character(self.volume.work_dir / "characters", st.character, boundary=self.volume.work_dir)
+                        if char.first_mes:
+                            greeting = char.first_mes.replace("{{char}}", char.name).replace("{{user}}", st.user_name)
+                            save_chat_history(self._chat_history_path(), [{"role": "assistant", "content": greeting}])
+                            msg = f"{msg}\n\n{greeting}"
+                    except ChatError:
+                        pass
+                self.reply(event_id, msg)
+            else:
+                archived = self.volume.archive_session(self.now())
+                msg = f"🆕 New session started. Archived previous as {archived.name}." if archived else "🆕 New session started (there was no previous session)."
+                self.reply(event_id, msg)
+            return
+        if cmd.name == "mode":
+            arg = cmd.args.strip().lower()
+            if not arg:
+                self.reply(event_id, f"Current mode: `{st.mode}` (use `!mode pi` or `!mode chat`).")
+                return
+            if arg not in ("pi", "chat"):
+                self.reply(event_id, "Usage: `!mode pi` or `!mode chat`.")
+                return
+            st.mode = arg
+            st.save(self._chat_state_path())
+            if arg == "chat":
+                detail = f"preset={st.preset or 'none'}, char={st.character or 'none'}, model={st.model or self.s.pi.model or 'unset'}"
+                self.reply(event_id, f"💬 Switched to **chat** mode ({detail}). Presets live in `presets/`, characters in `characters/`.")
+            else:
+                self.reply(event_id, "🛠 Switched to **pi** coding-agent mode.")
+            return
+        if cmd.name == "preset":
+            presets_dir = self.volume.work_dir / "presets"
+            if not cmd.args:
+                avail = list_assets(presets_dir, (".json",), boundary=self.volume.work_dir)
+                listing = "\n".join(f"{i}. `{n}`" for i, n in enumerate(avail, 1)) if avail else "(none in presets/)"
+                self.reply(event_id, f"Active preset: `{st.preset or 'none'}`\n{listing}")
+                return
+            if cmd.args.lower() in ("clear", "none", "off"):
+                st.preset = None
+                st.save(self._chat_state_path())
+                self.reply(event_id, "Cleared active preset.")
+                return
+            try:
+                resolved = resolve_asset_name(presets_dir, cmd.args, (".json",), boundary=self.volume.work_dir)
+                p = load_preset(presets_dir, resolved, boundary=self.volume.work_dir)
+            except ChatError as e:
+                self.reply(event_id, f"⚠️ {e}")
+                return
+            st.preset = p.name
+            st.save(self._chat_state_path())
+            self.reply(event_id, f"✅ Active preset set to `{p.name}`" + (f" (model: `{p.model}`)" if p.model else "") + ".")
+            return
+        if cmd.name == "char":
+            chars_dir = self.volume.work_dir / "characters"
+            if not cmd.args:
+                avail = list_assets(chars_dir, (".json", ".png"), boundary=self.volume.work_dir)
+                listing = "\n".join(f"{i}. `{n}`" for i, n in enumerate(avail, 1)) if avail else "(none in characters/)"
+                self.reply(event_id, f"Active character: `{st.character or 'none'}`\n{listing}")
+                return
+            if cmd.args.lower() in ("clear", "none", "off"):
+                st.character = None
+                st.save(self._chat_state_path())
+                self.reply(event_id, "Cleared active character.")
+                return
+            try:
+                resolved = resolve_asset_name(
+                    chars_dir, cmd.args, (".json", ".png"), check_char_name=True, boundary=self.volume.work_dir
+                )
+                c = load_character(chars_dir, resolved, boundary=self.volume.work_dir)
+            except ChatError as e:
+                self.reply(event_id, f"⚠️ {e}")
+                return
+            st.character = resolved
+            st.save(self._chat_state_path())
+            self.reply(event_id, f"✅ Active character set to **{c.name}** (`{st.character}`).")
+            return
+        if cmd.name == "model":
+            if not cmd.args:
+                eff = st.model or self.s.pi.model or "(unset)"
+                self.reply(event_id, f"Chat model override: `{st.model or 'none'}` (effective: `{eff}`).")
+                return
+            if cmd.args.lower() in ("clear", "none", "default"):
+                st.model = None
+                st.save(self._chat_state_path())
+                self.reply(event_id, f"Cleared chat model override (back to `{self.s.pi.model or 'unset'}`).")
+                return
+            st.model = cmd.args.strip()
+            st.save(self._chat_state_path())
+            self.reply(event_id, f"✅ Chat model override set to `{st.model}`.")
+            return
+        if cmd.name == "undo":
+            if st.mode != "chat":
+                self.reply(event_id, "`!undo` is only available in chat mode (`!mode chat`).")
+                return
+            hist = load_chat_history(self._chat_history_path())
+            if not hist:
+                self.reply(event_id, "Nothing to undo.")
+                return
+            if hist[-1]["role"] == "assistant":
+                hist.pop()
+            if hist and hist[-1]["role"] == "user":
+                hist.pop()
+            save_chat_history(self._chat_history_path(), hist)
+            self.reply(event_id, f"↩️ Removed the last turn ({len(hist)} messages left).")
+            return
+        if cmd.name == "regen":
+            if st.mode != "chat":
+                self.reply(event_id, "`!regen` is only available in chat mode (`!mode chat`).")
+                return
+            orig_hist = load_chat_history(self._chat_history_path())
+            hist = list(orig_hist)
+            if hist and hist[-1]["role"] == "assistant":
+                hist.pop()
+            if not hist or hist[-1]["role"] != "user":
+                self.reply(event_id, "No previous user message to regenerate.")
+                return
+            last_user = hist.pop()["content"]
+            save_chat_history(self._chat_history_path(), hist)
+            with Typing(lambda on: self.call(self.client.typing, self.s.room_id, self.s.bot_user, on), self.s.typing_refresh):
+                result = self.chat_turn(self.volume, last_user, st)
+            if not result.ok:
+                # Restore original history so a transient error never drops the user's last message.
+                save_chat_history(self._chat_history_path(), orig_hist)
+                self.stats["errors"].append({"event_id": event_id, "exit": result.exit_code, "timed_out": result.timed_out})
+            self.reply(event_id, format_chat_reply(result))
+            return
+
     def reply(self, event_id: str, text: str) -> None:
         parts = commands.split_message(self.scrub(text), self.s.reply_limit)
         for i, part in enumerate(parts):
             if len(parts) > 1:
                 part = f"{part}\n\n({i + 1}/{len(parts)})"
-            self.call(self.transport.send_notice, self.s.room_id, part, f"{event_id}-{i}")
+            html_body = markdown_to_html(part)
+            self.call(self.transport.send_notice, self.s.room_id, part, f"{event_id}-{i}", html_body)
 
     def status_text(self) -> str:
         v = self.volume
@@ -499,6 +687,11 @@ class Bot:
             lines.append("• session: none yet (next message starts one)")
         archived = len(list(v.archive_dir.glob("*.jsonl"))) if v.archive_dir.exists() else 0
         lines.append(f"• archived sessions: {archived}")
+        st = self._load_chat_state()
+        if st.mode == "chat":
+            lines.append(f"• mode: chat (preset: {st.preset or 'none'}, char: {st.character or 'none'}, model: {st.model or self.s.pi.model or 'unset'})")
+        else:
+            lines.append("• mode: pi")
         lines.append(f"• model: {self.s.pi.model_ref if self.s.pi.model else '(PI_MODEL not set)'}")
         lines.append(f"• pi: {self.env.get('PI_VERSION', 'unknown')}, runs as {self.s.pi.run_as or 'current user'}")
         try:

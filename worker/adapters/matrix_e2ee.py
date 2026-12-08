@@ -285,12 +285,20 @@ class EncryptedRoomClient:
 
     # --- send ------------------------------------------------------------
 
-    def send_notice(self, room_id: str, body: str, txn_id: str | None = None) -> str:
+    def send_notice(
+        self, room_id: str, body: str, txn_id: str | None = None, formatted_body: str | None = None
+    ) -> str:
         assert self.loop is not None
-        return self.loop.run(self._send_notice(room_id, body, txn_id))
+        return self.loop.run(self._send_notice(room_id, body, txn_id, formatted_body))
 
-    async def _send_notice(self, room_id: str, body: str, txn_id: str | None) -> str:
-        return await self._send_encrypted(room_id, {"msgtype": "m.notice", "body": body}, txn_id)
+    async def _send_notice(
+        self, room_id: str, body: str, txn_id: str | None, formatted_body: str | None = None
+    ) -> str:
+        content: dict = {"msgtype": "m.notice", "body": body}
+        if formatted_body:
+            content["format"] = "org.matrix.custom.html"
+            content["formatted_body"] = formatted_body
+        return await self._send_encrypted(room_id, content, txn_id)
 
     def _require_encrypted(self, room_id: str) -> None:
         room = self.client.rooms.get(room_id) if self.client else None
