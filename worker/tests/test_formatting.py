@@ -42,3 +42,7 @@ def test_underscores_inside_identifiers_not_italicized():
     assert out is not None
     assert "my_var_name" in out
     assert "<em>italic words</em>" in out
+
+
+def test_spaced_asterisks_not_italicized():
+    assert markdown_to_html("2 * 3 * 4 = 24") is None

@@ -37,6 +37,7 @@ from . import commands
 from .chat_runner import (
     ChatError,
     ChatState,
+    format_chat_reply,
     list_assets,
     load_character,
     load_chat_history,
@@ -223,7 +224,7 @@ class Bot:
         )
         self.chat_turn = chat_turn or (
             lambda vol, prompt, st: run_chat_turn(
-                vol, prompt, st, self.s.pi.model, self.env.get(self.s.pi.api_key_env, "")
+                vol, prompt, st, self.s.pi.model, self.env.get("OPENROUTER_API_KEY", "")
             )
         )
         self.stats = {"handled": 0, "pi_turns": 0, "syncs": 0, "errors": []}
@@ -450,7 +451,7 @@ class Bot:
                 result = self.chat_turn(self.volume, body, chat_state)
             if not result.ok:
                 self.stats["errors"].append({"event_id": event_id, "exit": result.exit_code, "timed_out": result.timed_out})
-            self.reply(event_id, format_reply(result, self.s.pi.timeout))
+            self.reply(event_id, format_chat_reply(result))
             return
 
         log(f"pi turn for {event_id} ({len(body)} chars)")
@@ -521,6 +522,10 @@ class Bot:
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.now()))
         self.volume.archive_dir.mkdir(parents=True, exist_ok=True)
         dst = self.volume.archive_dir / f"chat-{stamp}.jsonl"
+        n = 2
+        while dst.exists():
+            dst = self.volume.archive_dir / f"chat-{stamp}-{n}.jsonl"
+            n += 1
         os.replace(src, dst)
         return dst
 
@@ -535,7 +540,7 @@ class Bot:
                 msg = f"🆕 New chat session started. Archived previous as {archived.name}." if archived else "🆕 New chat session started."
                 if st.character:
                     try:
-                        char = load_character(self.volume.work_dir / "characters", st.character)
+                        char = load_character(self.volume.work_dir / "characters", st.character, boundary=self.volume.work_dir)
                         if char.first_mes:
                             greeting = char.first_mes.replace("{{char}}", char.name).replace("{{user}}", st.user_name)
                             save_chat_history(self._chat_history_path(), [{"role": "assistant", "content": greeting}])
@@ -567,7 +572,7 @@ class Bot:
         if cmd.name == "preset":
             presets_dir = self.volume.work_dir / "presets"
             if not cmd.args:
-                avail = list_assets(presets_dir, (".json",))
+                avail = list_assets(presets_dir, (".json",), boundary=self.volume.work_dir)
                 listing = "\n".join(f"{i}. `{n}`" for i, n in enumerate(avail, 1)) if avail else "(none in presets/)"
                 self.reply(event_id, f"Active preset: `{st.preset or 'none'}`\n{listing}")
                 return
@@ -577,8 +582,8 @@ class Bot:
                 self.reply(event_id, "Cleared active preset.")
                 return
             try:
-                resolved = resolve_asset_name(presets_dir, cmd.args, (".json",))
-                p = load_preset(presets_dir, resolved)
+                resolved = resolve_asset_name(presets_dir, cmd.args, (".json",), boundary=self.volume.work_dir)
+                p = load_preset(presets_dir, resolved, boundary=self.volume.work_dir)
             except ChatError as e:
                 self.reply(event_id, f"⚠️ {e}")
                 return
@@ -589,7 +594,7 @@ class Bot:
         if cmd.name == "char":
             chars_dir = self.volume.work_dir / "characters"
             if not cmd.args:
-                avail = list_assets(chars_dir, (".json", ".png"))
+                avail = list_assets(chars_dir, (".json", ".png"), boundary=self.volume.work_dir)
                 listing = "\n".join(f"{i}. `{n}`" for i, n in enumerate(avail, 1)) if avail else "(none in characters/)"
                 self.reply(event_id, f"Active character: `{st.character or 'none'}`\n{listing}")
                 return
@@ -599,8 +604,10 @@ class Bot:
                 self.reply(event_id, "Cleared active character.")
                 return
             try:
-                resolved = resolve_asset_name(chars_dir, cmd.args, (".json", ".png"), check_char_name=True)
-                c = load_character(chars_dir, resolved)
+                resolved = resolve_asset_name(
+                    chars_dir, cmd.args, (".json", ".png"), check_char_name=True, boundary=self.volume.work_dir
+                )
+                c = load_character(chars_dir, resolved, boundary=self.volume.work_dir)
             except ChatError as e:
                 self.reply(event_id, f"⚠️ {e}")
                 return
@@ -641,7 +648,8 @@ class Bot:
             if st.mode != "chat":
                 self.reply(event_id, "`!regen` is only available in chat mode (`!mode chat`).")
                 return
-            hist = load_chat_history(self._chat_history_path())
+            orig_hist = load_chat_history(self._chat_history_path())
+            hist = list(orig_hist)
             if hist and hist[-1]["role"] == "assistant":
                 hist.pop()
             if not hist or hist[-1]["role"] != "user":
@@ -652,8 +660,10 @@ class Bot:
             with Typing(lambda on: self.call(self.client.typing, self.s.room_id, self.s.bot_user, on), self.s.typing_refresh):
                 result = self.chat_turn(self.volume, last_user, st)
             if not result.ok:
+                # Restore original history so a transient error never drops the user's last message.
+                save_chat_history(self._chat_history_path(), orig_hist)
                 self.stats["errors"].append({"event_id": event_id, "exit": result.exit_code, "timed_out": result.timed_out})
-            self.reply(event_id, format_reply(result, self.s.pi.timeout))
+            self.reply(event_id, format_chat_reply(result))
             return
 
     def reply(self, event_id: str, text: str) -> None:

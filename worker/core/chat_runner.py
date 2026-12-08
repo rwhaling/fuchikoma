@@ -28,7 +28,9 @@ from .state import Volume, atomic_write_text, read_text
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 USER_AGENT = "fuchikoma-worker/1.0"
-MAX_ASSET_BYTES = 2 * 1024 * 1024
+MAX_JSON_BYTES = 2 * 1024 * 1024
+MAX_PNG_BYTES = 10 * 1024 * 1024
+MAX_ZTXT_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_HISTORY = 60
 DEFAULT_TIMEOUT = 120.0
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -101,12 +103,26 @@ class Character:
     post_history: str = ""
 
 
-def _safe_asset(root: Path, name: str, exts: tuple[str, ...]) -> Path:
+def _check_asset_root(root: Path, boundary: Path | None = None) -> Path:
+    """Refuse symlinked asset directories or roots escaping `boundary`."""
+    if root.is_symlink():
+        raise ChatError(f"symlinked directory is not allowed: {root.name}/")
+    resolved = root.resolve()
+    if boundary is not None:
+        b = boundary.resolve()
+        try:
+            resolved.relative_to(b)
+        except ValueError:
+            raise ChatError(f"directory escapes workspace: {root.name}/") from None
+    return resolved
+
+
+def _safe_asset(root: Path, name: str, exts: tuple[str, ...], *, boundary: Path | None = None) -> Path:
     """Resolve `<name>` inside `root` without allowing traversal or symlinks escaping `root`."""
     cleaned = name.strip()
     if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned.startswith("."):
         raise ChatError(f"invalid name: {name!r}")
-    base = root.resolve()
+    base = _check_asset_root(root, boundary)
     candidates = [base / cleaned] if Path(cleaned).suffix.lower() in exts else [base / f"{cleaned}{e}" for e in exts]
     for cand in candidates:
         if cand.is_symlink():
@@ -117,29 +133,40 @@ def _safe_asset(root: Path, name: str, exts: tuple[str, ...]) -> Path:
         except ValueError:
             raise ChatError(f"path escapes directory: {name!r}") from None
         if resolved.is_file():
-            if resolved.stat().st_size > MAX_ASSET_BYTES:
-                raise ChatError(f"{resolved.name} exceeds {MAX_ASSET_BYTES // (1024 * 1024)} MiB limit")
+            limit = MAX_PNG_BYTES if resolved.suffix.lower() == ".png" else MAX_JSON_BYTES
+            if resolved.stat().st_size > limit:
+                raise ChatError(f"{resolved.name} exceeds {limit // (1024 * 1024)} MiB limit")
             return resolved
     raise ChatError(f"not found in {root.name}/: {name!r}")
 
 
-def list_assets(root: Path, exts: tuple[str, ...]) -> list[str]:
-    if not root.is_dir():
+def list_assets(root: Path, exts: tuple[str, ...], *, boundary: Path | None = None) -> list[str]:
+    if root.is_symlink() or not root.is_dir():
         return []
-    names = []
-    for p in sorted(root.iterdir()):
+    try:
+        base = _check_asset_root(root, boundary)
+    except ChatError:
+        return []
+    seen: set[str] = set()
+    names: list[str] = []
+    for p in sorted(base.iterdir()):
         if not p.is_symlink() and p.is_file() and p.suffix.lower() in exts and not p.name.startswith("."):
-            names.append(p.stem)
+            if p.stem not in seen:
+                seen.add(p.stem)
+                names.append(p.stem)
     return names
 
 
-def resolve_asset_name(root: Path, query: str, exts: tuple[str, ...], *, check_char_name: bool = False) -> str:
+def resolve_asset_name(
+    root: Path, query: str, exts: tuple[str, ...], *, check_char_name: bool = False, boundary: Path | None = None
+) -> str:
     """Resolve a user query (1-based index, exact stem, or case-insensitive substring)
     to a single asset stem inside `root`."""
     q = query.strip()
     if not q or "/" in q or "\\" in q or ".." in q or q.startswith("."):
         raise ChatError(f"invalid name: {query!r}")
-    avail = list_assets(root, exts)
+    _check_asset_root(root, boundary)
+    avail = list_assets(root, exts, boundary=boundary)
     if not avail:
         raise ChatError(f"no files found in {root.name}/")
     # 1. 1-based numeric index from the numbered listing
@@ -174,9 +201,9 @@ def resolve_asset_name(root: Path, query: str, exts: tuple[str, ...], *, check_c
     raise ChatError(f"not found in {root.name}/: {query!r}")
 
 
-def load_preset(presets_dir: Path, name: str) -> Preset:
+def load_preset(presets_dir: Path, name: str, *, boundary: Path | None = None) -> Preset:
     """Load either a simple JSON preset or a SillyTavern Chat Completion preset JSON."""
-    path = _safe_asset(presets_dir, name, (".json",))
+    path = _safe_asset(presets_dir, name, (".json",), boundary=boundary)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as e:
@@ -282,7 +309,11 @@ def _extract_png_chara(raw: bytes) -> dict[str, Any]:
             if ctype == b"zTXt":
                 if not payload:
                     continue
-                payload = zlib.decompress(payload[1:])
+                decomp = zlib.decompressobj()
+                out = decomp.decompress(payload[1:], MAX_ZTXT_BYTES + 1)
+                if len(out) > MAX_ZTXT_BYTES or decomp.unconsumed_tail:
+                    raise ChatError("PNG character zTXt metadata exceeds size limit")
+                payload = out
             decoded = base64.b64decode(payload)
             return json.loads(decoded.decode("utf-8"))
         if ctype == b"IEND":
@@ -290,9 +321,9 @@ def _extract_png_chara(raw: bytes) -> dict[str, Any]:
     raise ChatError("PNG character card has no embedded 'chara' metadata chunk")
 
 
-def load_character(chars_dir: Path, name: str) -> Character:
+def load_character(chars_dir: Path, name: str, *, boundary: Path | None = None) -> Character:
     """Load a SillyTavern V1/V2 JSON or PNG character card."""
-    path = _safe_asset(chars_dir, name, (".json", ".png"))
+    path = _safe_asset(chars_dir, name, (".json", ".png"), boundary=boundary)
     try:
         if path.suffix.lower() == ".png":
             raw_obj = _extract_png_chara(path.read_bytes())
@@ -414,8 +445,8 @@ def run_chat_turn(
     presets_dir = volume.work_dir / "presets"
     chars_dir = volume.work_dir / "characters"
     try:
-        preset = load_preset(presets_dir, state.preset) if state.preset else None
-        character = load_character(chars_dir, state.character) if state.character else None
+        preset = load_preset(presets_dir, state.preset, boundary=volume.work_dir) if state.preset else None
+        character = load_character(chars_dir, state.character, boundary=volume.work_dir) if state.character else None
     except ChatError as e:
         return PiResult(False, "", 1, str(e), False, 0.0)
 
@@ -434,33 +465,51 @@ def run_chat_turn(
         payload.update(preset.params)
 
     started = time.monotonic()
+    owns_session = http is None
     sess = http or requests.Session()
     try:
-        resp = sess.post(
-            url,
-            json=payload,
-            headers={"Authorization": f"Bearer {api_key}", "User-Agent": USER_AGENT},
-            timeout=timeout,
-        )
-    except requests.Timeout:
-        return PiResult(False, "", None, "OpenRouter request timed out", True, time.monotonic() - started)
-    except requests.RequestException as e:
-        return PiResult(False, "", 1, f"OpenRouter request failed: {type(e).__name__}", False, time.monotonic() - started)
+        try:
+            resp = sess.post(
+                url,
+                json=payload,
+                headers={"Authorization": f"Bearer {api_key}", "User-Agent": USER_AGENT},
+                timeout=timeout,
+            )
+        except requests.Timeout:
+            return PiResult(False, "", None, "OpenRouter request timed out", True, time.monotonic() - started)
+        except requests.RequestException as e:
+            return PiResult(False, "", 1, f"OpenRouter request failed: {type(e).__name__}", False, time.monotonic() - started)
+    finally:
+        if owns_session:
+            sess.close()
     duration = time.monotonic() - started
 
     if resp.status_code >= 400:
         return PiResult(False, "", 1, f"OpenRouter HTTP {resp.status_code}: {resp.text[:300]}", False, duration)
     try:
         data = resp.json()
-        reply_text = str(data["choices"][0]["message"]["content"] or "").strip()
+        raw_reply = str(data["choices"][0]["message"]["content"] or "")
     except Exception as e:
         return PiResult(False, "", 1, f"unexpected OpenRouter response: {type(e).__name__}", False, duration)
 
-    if preset and preset.prefill and not reply_text.startswith(preset.prefill):
+    if preset and preset.prefill:
         prefill = _subst(preset.prefill, character.name if character else "Assistant", state.user_name)
-        reply_text = prefill + reply_text
+        reply_text = raw_reply.rstrip()
+        if not reply_text.startswith(prefill):
+            reply_text = prefill + reply_text
+    else:
+        reply_text = raw_reply.strip()
 
     history.append({"role": "user", "content": prompt})
     history.append({"role": "assistant", "content": reply_text})
     save_chat_history(history_path, history)
     return PiResult(True, reply_text, 0, "", False, duration)
+
+
+def format_chat_reply(result: PiResult, timeout: float = DEFAULT_TIMEOUT) -> str:
+    if result.timed_out:
+        return f"⚠️ OpenRouter request timed out after {int(timeout)} s."
+    if not result.ok:
+        detail = result.stderr_tail or "unknown error"
+        return f"⚠️ Chat error: {detail}"
+    return result.text or "(empty reply)"

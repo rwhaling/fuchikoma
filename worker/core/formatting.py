@@ -16,8 +16,8 @@ _LIST_RE = re.compile(r"^[-*]\s+(.*)$")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _BOLD_RE = re.compile(r"\*\*([^\n*](?:[^\n]*?[^\n*])?)\*\*")
 _STRIKE_RE = re.compile(r"~~([^\n~](?:[^\n]*?[^\n~])?)~~")
-_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^\n*](?:[^\n]*?[^\n*])?)\*(?!\*)")
-_ITALIC_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])_([^\n_](?:[^\n]*?[^\n_])?)_(?![A-Za-z0-9_])")
+_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?!\s)([^\n*](?:[^\n]*?[^\n*\s])?)\*(?!\*)")
+_ITALIC_UNDER_RE = re.compile(r"(?<![A-Za-z0-9_])_(?!\s)([^\n_](?:[^\n]*?[^\n_\s])?)_(?![A-Za-z0-9_])")
 
 
 def _format_inline(escaped: str) -> str:

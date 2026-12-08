@@ -243,3 +243,132 @@ def test_resolve_asset_name_supports_index_substring_and_card_name(tmp_path: Pat
         resolve_asset_name(pdir, "9", (".json",))
     # Matches embedded character card `name` even when filename is unrelated
     assert resolve_asset_name(cdir, "aria", (".json", ".png"), check_char_name=True) == "export_9912_final"
+
+
+def test_symlinked_presets_dir_is_refused(tmp_path: Path):
+    vol = Volume(tmp_path / "vol")
+    vol.ensure_layout()
+    (vol.sessions_dir / "secret.json").write_text(json.dumps({"system_prompt": "TOP SECRET"}))
+    (vol.work_dir / "presets").symlink_to(vol.sessions_dir)
+
+    from core.chat_runner import list_assets
+
+    assert list_assets(vol.work_dir / "presets", (".json",), boundary=vol.work_dir) == []
+    with pytest.raises(ChatError, match="symlinked directory"):
+        load_preset(vol.work_dir / "presets", "secret", boundary=vol.work_dir)
+
+
+def test_prefill_preserves_leading_space_and_avoids_doubling(tmp_path: Path):
+    vol = Volume(tmp_path / "vol")
+    vol.ensure_layout()
+    (vol.work_dir / "presets").mkdir(parents=True)
+    (vol.work_dir / "characters").mkdir(parents=True)
+    (vol.work_dir / "presets" / "p1.json").write_text(json.dumps({
+        "system_prompt": "Test",
+        "prefill": "She smiled",
+    }))
+    (vol.work_dir / "presets" / "p2.json").write_text(json.dumps({
+        "system_prompt": "Test",
+        "prefill": "{{char}}:",
+    }))
+    (vol.work_dir / "characters" / "aria.json").write_text(json.dumps({"name": "Aria"}))
+
+    class FakeResp:
+        def __init__(self, content):
+            self.status_code = 200
+            self.text = ""
+            self._c = content
+
+        def json(self):
+            return {"choices": [{"message": {"content": self._c}}]}
+
+    class FakeHttp:
+        def __init__(self, content):
+            self._c = content
+
+        def post(self, *a, **kw):
+            return FakeResp(self._c)
+
+    # Leading space preserved when joining continuation to prefill
+    r1 = run_chat_turn(vol, "hi", ChatState(mode="chat", preset="p1"), "m", "k", http=FakeHttp(" and waved. "))
+    assert r1.ok and r1.text == "She smiled and waved."
+
+    # Substituted prefill already present in response is NOT doubled
+    r2 = run_chat_turn(vol, "hi", ChatState(mode="chat", preset="p2", character="aria"), "m", "k", http=FakeHttp("Aria: hello"))
+    assert r2.ok and r2.text == "Aria: hello"
+
+
+def test_failed_regen_preserves_history_and_double_new_does_not_overwrite_archive(tmp_path: Path):
+    fake = FakeMatrix()
+    fake.valid_tokens.add("good-token")
+    env = {
+        "MATRIX_ROOM_ID": ROOM,
+        "MATRIX_HUMAN_USERS": HUMAN,
+        "MATRIX_BOT_USER": "@bot:example.org",
+        "MATRIX_ACCESS_TOKEN": "good-token",
+        "OPENROUTER_API_KEY": "sk-or-test-123456",
+        "PI_MODEL": "default/model",
+        "VOLUME_ROOT": str(tmp_path / "vol"),
+        "PI_RUN_AS": "",
+    }
+    vol = Volume(tmp_path / "vol")
+    vol.ensure_layout()
+    (vol.work_dir / "characters").mkdir(parents=True)
+    (vol.work_dir / "characters" / "aria.json").write_text(json.dumps({
+        "name": "Aria",
+        "first_mes": "Hello!",
+    }))
+
+    from core.chat_runner import save_chat_history
+    from core.pi_runner import PiResult
+
+    ChatState(mode="chat", character="aria").save(vol.sessions_dir / "chat_state.json")
+    orig = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "reply1"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "reply2"},
+    ]
+    save_chat_history(vol.sessions_dir / "chat.jsonl", orig)
+
+    def failing_chat_turn(v, prompt, st):
+        return PiResult(False, "", 1, "OpenRouter HTTP 502", False, 0.2)
+
+    bot = Bot(Settings.from_env(env), env, client=fake, chat_turn=failing_chat_turn, now=lambda: 1700000000.0)
+    fake.add("!regen")
+    fake.add("!new")
+    fake.add("!new")
+    assert bot.run()["status"] == "ok"
+
+    # Error message uses chat wording (not "Pi error")
+    assert any("Chat error: OpenRouter HTTP 502" in b for _, b, _ in fake.sent)
+    # Double !new in the same second created TWO archives without overwriting the real conversation
+    archives = {p.name: load_chat_history(p) for p in vol.archive_dir.glob("chat-*.jsonl")}
+    assert len(archives) == 2
+    assert orig in archives.values()
+
+
+def test_non_openrouter_pi_key_is_never_sent_to_openrouter(tmp_path: Path):
+    fake = FakeMatrix()
+    fake.valid_tokens.add("good-token")
+    env = {
+        "MATRIX_ROOM_ID": ROOM,
+        "MATRIX_HUMAN_USERS": HUMAN,
+        "MATRIX_BOT_USER": "@bot:example.org",
+        "MATRIX_ACCESS_TOKEN": "good-token",
+        "PI_PROVIDER": "anthropic",
+        "PI_API_KEY_ENV": "ANTHROPIC_API_KEY",
+        "ANTHROPIC_API_KEY": "sk-ant-secret-key",
+        "PI_MODEL": "claude-sonnet-4-5",
+        "VOLUME_ROOT": str(tmp_path / "vol"),
+        "PI_RUN_AS": "",
+    }
+    vol = Volume(tmp_path / "vol")
+    vol.ensure_layout()
+    ChatState(mode="chat").save(vol.sessions_dir / "chat_state.json")
+
+    bot = Bot(Settings.from_env(env), env, client=fake)
+    fake.add("hello")
+    assert bot.run()["status"] == "ok"
+    # Must fail cleanly because OPENROUTER_API_KEY is unset (never sends ANTHROPIC_API_KEY)
+    assert any("OPENROUTER_API_KEY is not set" in b for _, b, _ in fake.sent)
